@@ -19,10 +19,12 @@ TRADE = "current_treaty_trade_agreement"
 EMBARGOES = {"current_treaty_trade_embargoed", "current_treaty_embargoing_trade"}
 ALLIANCES = {"current_treaty_defensive_alliance", "current_treaty_military_alliance"}
 PERSONALITIES = {
-    "rom_ptolemaics": "Protect trade and the Nile; prioritize stability and regional security.",
-    "rom_parthia": "Protect independence and avoid costly multi-front conflicts.",
-    "rom_rome": "Balance expansion, reliable partners, and consolidation.",
-    "rom_seleucid": "Preserve imperial cohesion and reduce threats on multiple fronts.",
+    "rom_ptolemaics": "Use economic strength to support opportunistic expansion and secure valuable positions.",
+    "rom_parthia": "Exploit weaker or distracted rivals while protecting independence.",
+    "rom_rome": "Seek decisive opportunities for sustainable territorial growth and consolidate gains.",
+    "rom_carthage": "Balance commercial power with expansion and containment of emerging rivals.",
+    "rom_seleucid": "Turn concentrated strength into expansion when existing fronts are manageable.",
+    "rom_macedon": "Exploit favorable regional balances of power and consolidate newly acquired territory.",
 }
 ROOT = pathlib.Path(__file__).resolve().parent
 BRIDGE = ROOT / "runtime" / ".bridge"
@@ -177,6 +179,7 @@ def perspective(data, actor, history, allow_war=False, auto_trade=False, require
             if data["version"] == "R2AI2":
                 treaties = data["treaties"].get(actor, {}).get(target)
                 info.update(human=other["human"], reported_force_count=other["forces"],
+                            reported_war_count=other["wars"], reported_ally_count=other["allies"],
                             treaties=treaties, at_war=None if treaties is None else WAR in treaties,
                             shares_region_border=data["neighbors"].get(actor, {}).get(target))
                 if treaties is not None:
@@ -210,7 +213,7 @@ def perspective(data, actor, history, allow_war=False, auto_trade=False, require
             neighbors[target] = info
     return {"turn": data["turn"], "actor": actor, "own": own,
             "known_factions": neighbors, "personality": PERSONALITIES.get(actor,
-            "Preserve the faction, pursue sustainable prosperity and avoid needless conflict."),
+            "Build long-term power through opportunistic expansion, prudent diplomacy and consolidation."),
             "previous_proposals_not_confirmed_outcomes": history[-5:]}
 
 
@@ -250,17 +253,35 @@ def rules(view):
 def llm(view, args):
     instruction = (
         "You are the independent strategic adviser of a faction in a fictional turn-based historical game. "
-        "Choose one action to improve your faction's survival, long-term power and security. "
+        "Choose the single diplomatic action that best improves your faction's long-term relative power, "
+        "territorial growth, survival and economic capacity. Expansion and strategic competition are positive "
+        "objectives; peace and trade are instruments, not objectives in themselves. "
+        "Reevaluate the current situation every turn. Do not follow a fixed enemy list, fixed territorial "
+        "objective, historical script, or predetermined level of hostility. "
         "Only use the target's allowed_actions. Use observed treaties and at_war; null means unknown. "
         "Attitude is not a treaty; reported_force_count counts armies/fleets and is not combat strength. "
-        "Evaluate ending costly wars, especially when outnumbered or overstretched, before reinforcing existing friendships. "
-        "A hostile attitude does not preclude a pragmatic peace proposal. Consider neighbors, relative resources, and prior proposals. "
-        "Trade is generally positive-sum: favor new, mutually beneficial trade over a merely friendly stance "
-        "when no more urgent goal exists. Moderate dislike alone is not a reason to refuse trade. "
+        "Look for realistic expansion opportunities: reachable rivals with few regions or forces, "
+        "rivals distracted by other wars, exposed neighbors, and favorable relative resources or security. "
+        "Compare your existing wars, forces, food, treasury and allies with the target's reported region, "
+        "force, war and ally counts. Counts are incomplete proxies; do not assume military superiority "
+        "or invent specific geography, army positions, alliance partners or access routes. "
+        "If declare_war is allowed and a credible offensive opportunity outweighs its cost, choose it "
+        "rather than settling for a hostile stance. Favor manageable conflicts with a plausible territorial "
+        "or strategic payoff; avoid opening a new front when overstretched or when evidence is insufficient. "
+        "A trade agreement or friendly attitude alone should not make a rival immune from strategic competition, "
+        "but account for lost trade and reliability when considering a declaration. "
+        "Continue a strategically useful existing war if it offers realistic gains; seek peace when a war "
+        "is unproductive or dangerous, or when ending it frees resources for a better opportunity. "
+        "Do not seek peace merely because a war exists, or trade merely because trade is possible. "
+        "Trade and temporary cooperation can fund expansion and balance stronger rivals; favor them when "
+        "they are the best available action. Do not reverse course solely because a new turn has started. "
+        "Previous proposals are not confirmed outcomes: judge success using the current observed state. "
         "If ai_trade_auto_accept is true, eligible AI recipients accept by the cooperative economic policy; humans still decide. "
         "propose_peace and propose_trade are offers, not guaranteed agreements; peace requires explicit or reciprocal consent. "
         "seek_alliance encourages native diplomacy only, not a guaranteed alliance. "
-        "declare_war is permitted only when explicitly listed for that target; avoid gratuitous wars. "
+        "declare_war is permitted only when explicitly listed for that target. Do not manufacture wars "
+        "to satisfy a quota; abstain if no action has a credible strategic benefit. "
+        "Explain the concrete opportunity, tradeoff or strategic rationale behind the selected action. "
         "Return exactly one JSON object: action (stance, propose_peace, propose_trade, seek_alliance, declare_war), "
         "target (known faction or null), stance (integer -2,-1,1,2; 0 only for abstention), reason (short explanation). "
         "Cooperative offers require positive stance; declarations require negative stance. "

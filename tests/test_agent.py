@@ -72,7 +72,17 @@ class Tests(unittest.TestCase):
             self.assertIn("propose_trade", neutral["allowed_actions"])
             self.assertNotIn("declare_war", neutral["allowed_actions"])
             enabled = agent.perspective(s, "rom_rome", [], allow_war=True)
-            self.assertIn("declare_war", enabled["known_factions"]["rom_ptolemaics"]["allowed_actions"])
+            target = enabled["known_factions"]["rom_ptolemaics"]
+            self.assertIn("declare_war", target["allowed_actions"])
+            self.assertEqual(target["reported_war_count"], s["factions"]["rom_ptolemaics"]["wars"])
+            self.assertEqual(target["reported_ally_count"], s["factions"]["rom_ptolemaics"]["allies"])
+            self.assertNotIn("treasury", target)
+            self.assertNotIn("food", target)
+            war = {"action": "declare_war", "target": "rom_ptolemaics", "stance": -1,
+                   "reason": "Opportunity against a distracted neighboring rival."}
+            self.assertEqual(agent.validate(war, enabled), war)
+            with self.assertRaises(ValueError):
+                agent.validate(war, agent.perspective(s, "rom_rome", [], False))
 
     def test_treaty_actions_fail_closed(self):
         with tempfile.TemporaryDirectory() as d:
@@ -252,6 +262,12 @@ class Tests(unittest.TestCase):
             self.assertNotIn("temperature", payload)
             self.assertEqual(payload["reasoning_effort"], "low")
             self.assertEqual(payload["model"], "gpt-6-luna")
+            prompt = payload["messages"][0]["content"]
+            self.assertIn("Expansion and strategic competition", prompt)
+            self.assertIn("Reevaluate the current situation every turn", prompt)
+            self.assertIn("Do not follow a fixed enemy list", prompt)
+            self.assertIn("If declare_war is allowed", prompt)
+            self.assertIn("Do not manufacture wars", prompt)
 
     def test_api_error_redacts_key(self):
         args = types.SimpleNamespace(model="gpt-6-luna", url="https://api.openai.com/v1", reasoning_effort="low", temperature=0.2, api_timeout=60)

@@ -136,6 +136,23 @@ exact military strength, and keeps rival treasuries and food private. An
 attitude is not a treaty. The native AI retains control of battles,
 recruitment and military movement.
 
+### Opportunistic expansion strategy
+
+The LLM reevaluates current opportunities each turn rather than following
+fixed territorial objectives or predetermined faction enemies. It considers
+its existing fronts, own resources, rough relative force/region counts,
+reported rival war and ally counts, proximity and known treaties. Peace and
+trade are strategic tools, not the sole objectives. If a credible opportunity
+outweighs the risks, it may choose a declaration of war; enable this explicitly
+with `ROME2_ALLOW_WAR_DECLARATIONS=true`. A player faction may be targeted
+by a declaration, but is never itself controlled by the planner. There is no
+war quota or persistent conquest script, and only one decision per managed
+faction per turn. Native AI handles actual movements, recruitment and battles.
+
+The information is deliberately incomplete; relative force counts are not
+combat strength. The LLM's judgment and in-game outcomes are not guaranteed,
+and direct declarations should be tested in a disposable save.
+
 ### Diplomatic offers (experimental R2AI2)
 
 Save the campaign before reloading the bridge. Run `./run.sh setup` and restart
