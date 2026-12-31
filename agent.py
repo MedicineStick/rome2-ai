@@ -508,7 +508,10 @@ def run(args):
         with memory.open("a", encoding="utf-8") as file:
             for record in records:
                 file.write(json.dumps(record, ensure_ascii=False) + "\n")
-        print("Orders queued, NOT applied. Click the apply script in Scriptum.")
+        if source is not None:
+            print("Orders prepared; watcher will relay automatically. Awaiting Lua execution receipt.")
+        else:
+            print("Orders queued, not yet applied. Live bridge consumes matching orders automatically; manual mode requires apply.")
     else:
         print("Dry run. No orders or memory written.")
 

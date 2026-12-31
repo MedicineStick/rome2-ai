@@ -320,6 +320,16 @@ class Tests(unittest.TestCase):
                 agent.setup(path)
                 self.assertIn("local order_wait_seconds = 120", (path / "r2ai_live.lua").read_text())
 
+    def test_live_receipt_contract(self):
+        script = (ROOT / "lua/r2ai_apply_verified.lua").read_text()
+        self.assertIn('receipt("started"', script)
+        self.assertIn('receipt("processed"', script)
+        self.assertIn('receipt("failed"', script)
+        self.assertIn('pcall(apply_batch)', script)
+        self.assertIn('Engine command returned: declare_war', script)
+        self.assertIn('apply_receipt.tsv', script)
+        self.assertIn('ticket.consumed = true', script)
+
     def test_setup(self):
         with tempfile.TemporaryDirectory() as d:
             p = pathlib.Path(d)

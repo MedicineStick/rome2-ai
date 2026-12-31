@@ -7,6 +7,33 @@ local turn = model:turn_number()
 local ticket = r2ai_pending
 assert(ticket and not ticket.consumed and ticket.turn == turn, "Export a fresh snapshot first")
 local version = ticket.version or "R2AI1"
+-- Persist execution evidence even when the Scriptum console is not open.
+-- An engine command returning is not proof that a treaty changed.
+local function clean(value)
+    return tostring(value):gsub("[\t\r\n]", " ")
+end
+local function execution_log(message)
+    pcall(function()
+        local file = io.open(root .. "/lifecycle.log", "a")
+        if file then
+            file:write(tostring(os.time()), " Apply turn ", tostring(turn), " token ",
+                       ticket.token, " ", clean(message), "\n")
+            file:close()
+        end
+    end)
+end
+local function receipt(status, detail)
+    execution_log(status .. ": " .. clean(detail))
+    pcall(function()
+        local path = root .. "/apply_receipt.tsv"
+        local file = assert(io.open(path .. ".tmp", "w"))
+        file:write(version, "\t", tostring(turn), "\t", ticket.token,
+                   "\t", status, "\t", clean(detail), "\n")
+        file:close()
+        assert(os.rename(path .. ".tmp", path))
+    end)
+end
+local function apply_batch()
 local file = assert(io.open(root .. "/orders.tsv", "r"))
 local header = file:read("*l")
 local requested, global_orders = {}, {}
@@ -134,6 +161,7 @@ local function execute_agreement(current_game, action, actor, target)
     else
         error("Unsupported agreement")
     end
+    execution_log("Engine command returned: " .. action .. " " .. actor .. " -> " .. target)
     consul.console.write("R2AI accepted agreement queued: " .. actor .. " -> " .. target .. " (" .. action .. "); read back next turn.")
 end
 
@@ -179,6 +207,7 @@ local function execute_ai_trade(a,b,require_border)
     if active[a]:is_human() or active[b]:is_human() or
         not eligible("propose_trade", active[a], b) or not eligible("propose_trade", active[b], a) or
         not routes_available(active[a],active[b]) or (require_border and not shares_border(active[a],active[b])) then
+        execution_log("Trade skipped: live route/treaty/border check failed for " .. a .. " -> " .. b)
         consul.console.write("R2AI trade not eligible; retaining stance only: " .. a .. " -> " .. b)
         return
     end
@@ -189,6 +218,7 @@ local function execute_ai_trade(a,b,require_border)
 end
 for _,order in ipairs(requested) do
     local a,b,s,action = order.actor,order.target,order.stance,order.action
+    execution_log("Managed action: " .. action .. " " .. a .. " -> " .. b)
     game:cai_strategic_stance_manager_promote_specified_stance_towards_target_faction_by_number(a,b,s)
     consul.console.write("R2AI requested stance " .. s .. ": " .. a .. " -> " .. b)
     local read_ok, readback = pcall(function()
@@ -217,6 +247,7 @@ for _,order in ipairs(requested) do
         consul.console.write("R2AI alliance intention; native AI retains treaty control: " .. a .. " -> " .. b)
     elseif action == "declare_war" then
         game:force_declare_war(a,b)
+        execution_log("Engine command returned: declare_war " .. a .. " -> " .. b)
         consul.console.write("R2AI war declaration queued: " .. a .. " -> " .. b)
     end
 end
@@ -229,3 +260,16 @@ for _,order in ipairs(global_orders) do
     end
 end
 consul.console.write("R2AI processed " .. #requested .. " managed requests and " .. #global_orders .. " global trade pairs; game outcomes are not guaranteed.")
+return #requested .. " managed requests, " .. #global_orders .. " global trade pairs; treaty outcomes pending"
+end
+
+receipt("started", "Lua received batch; validating")
+local ok, result = pcall(apply_batch)
+if ok then
+    receipt("processed", result)
+else
+    receipt("failed", result)
+    -- Never automatically replay a possibly partially applied batch.
+    ticket.consumed = true
+    error(result)
+end

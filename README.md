@@ -61,9 +61,13 @@ If registration succeeded but you want to export immediately during your own
 turn, use `dofile("/absolute/project/runtime/.bridge/r2ai_live.lua")` in
 Consul Scriptum. Do not use this if the campaign identity hook failed.
 
-Check `runtime/.bridge/lifecycle.log` for startup registration and exports and
+Check `runtime/.bridge/lifecycle.log` for startup registration, exports,
+individual engine calls and application failures, `runtime/.bridge/apply_receipt.tsv`
+for the last Lua batch receipt (started, processed or failed), and
 `runtime/watch.log` (when running the watcher with nohup) for planning and
-snapshot gaps. If the game does not load the hook, restore the pack and use
+snapshot gaps. A processed receipt means the Lua batch returned successfully,
+not that all treaties changed. Verify outcomes in the following snapshot.
+If the game does not load the hook, restore the pack and use
 the manual fallback. Save-reload behavior still needs a real in-game test.
 The hook does not end turns or directly edit save files. It uses the game's
 named-value save/load API to persist an R2AI campaign identifier in normal saves.

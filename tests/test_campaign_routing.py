@@ -57,6 +57,22 @@ class RoutingTests(unittest.TestCase):
             self.assertTrue(watch.relay_orders(root, bridge, state))
             self.assertEqual((bridge / "orders.tsv").read_text(), orders)
 
+    def test_receipt_reports_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = pathlib.Path(tmp)
+            self.assertIsNone(watch.report_receipt(bridge, None))
+            path = bridge / "apply_receipt.tsv"
+            path.write_text("R2AI2\t15\t1234567890-1\tprocessed\tengine calls returned\n")
+            with patch("builtins.print") as report:
+                prev = watch.report_receipt(bridge, None)
+                self.assertIn("PROCESSED", report.call_args.args[0])
+                self.assertEqual(watch.report_receipt(bridge, prev), prev)
+                self.assertEqual(report.call_count, 1)
+                path.write_text("R2AI2\t16\t1234567891-2\tfailed\tTreaty status changed\n")
+                self.assertNotEqual(watch.report_receipt(bridge, prev), prev)
+                self.assertIn("FAILED", report.call_args.args[0])
+                self.assertEqual(report.call_count, 2)
+
     def test_single_watcher_switches_and_deduplicates(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = pathlib.Path(tmp) / "campaigns"

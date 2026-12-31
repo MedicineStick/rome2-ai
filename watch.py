@@ -49,7 +49,24 @@ def relay_orders(root, bridge, state):
         print("Campaign changed during planning; discarding outdated orders.", flush=True)
         return False
     agent.atomic(bridge / "orders.tsv", orders)
+    print(f"Orders relayed for turn {state['turn']}; awaiting Lua execution receipt.", flush=True)
     return True
+
+
+def report_receipt(bridge, previous):
+    """Report game-side acknowledgement once, with the exact turn/token."""
+    try:
+        raw = (bridge / "apply_receipt.tsv").read_text(encoding="utf-8").strip()
+    except OSError:
+        return previous
+    if raw == previous:
+        return previous
+    fields = raw.split("\t", 4)
+    if len(fields) == 5 and fields[0] in {"R2AI1", "R2AI2"} and fields[3] in {"started", "processed", "failed"}:
+        _, turn, token, status, detail = fields
+        print(f"Lua receipt turn {turn} ({token}): {status.upper()} — {detail}", flush=True)
+        return raw
+    return previous
 
 
 def main():
@@ -89,6 +106,7 @@ def main():
         if not args.legacy:
             agent.setup(bridge)
         seen = None
+        last_receipt = None
         latest_turn = None
         last_exported_turn = None
         attempts = 0
@@ -97,6 +115,7 @@ def main():
               "model:", args.model if args.backend == "llm" else "n/a",
               "reasoning:", args.reasoning_effort, "actors:", ", ".join(args.actors or []), flush=True)
         while True:
+            last_receipt = report_receipt(bridge, last_receipt)
             try:
                 live = bridge / "state.tsv"
                 raw = live.read_text(encoding="utf-8")

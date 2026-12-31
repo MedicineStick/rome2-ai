@@ -165,6 +165,9 @@ end
 r2ai_live_end = function(context)
     if context:faction():is_human() then
         r2ai_live_human = false
+        if r2ai_pending and not r2ai_pending.consumed then
+            lifecycle("Human turn ended before order processing: " .. r2ai_pending.turn .. " token " .. r2ai_pending.token)
+        end
         r2ai_pending = nil
         r2ai_offers = {}
     end
@@ -175,6 +178,7 @@ r2ai_live_timer = function(context)
         local ticket = r2ai_pending
         if not ticket or ticket.consumed then return end
         if r2ai_live_deadline and os.time() > r2ai_live_deadline then
+            lifecycle("Order processing timed out: " .. ticket.turn .. " token " .. ticket.token)
             consul.console.write("R2AI decision timed out; vanilla AI continues.")
             return
         end
@@ -190,6 +194,7 @@ r2ai_live_timer = function(context)
     end)
     if not ok then
         r2ai_pending = nil
+        lifecycle("Live timer stopped: " .. tostring(err))
         consul.console.write("R2AI live timer stopped: " .. tostring(err))
     end
 end
