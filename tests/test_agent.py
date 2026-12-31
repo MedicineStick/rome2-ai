@@ -74,7 +74,7 @@ class Tests(unittest.TestCase):
             enabled = agent.perspective(s, "rom_rome", [], allow_war=True)
             target = enabled["known_factions"]["rom_ptolemaics"]
             self.assertIn("declare_war", target["allowed_actions"])
-            self.assertEqual(target["reported_war_count"], s["factions"]["rom_ptolemaics"]["wars"])
+            self.assertEqual(target["reported_war_count"], 0)  # known treaty is peaceful
             self.assertEqual(target["reported_ally_count"], s["factions"]["rom_ptolemaics"]["allies"])
             self.assertNotIn("treasury", target)
             self.assertNotIn("food", target)
@@ -83,6 +83,31 @@ class Tests(unittest.TestCase):
             self.assertEqual(agent.validate(war, enabled), war)
             with self.assertRaises(ValueError):
                 agent.validate(war, agent.perspective(s, "rom_rome", [], False))
+
+    def test_strategic_wars_exclude_slaves_rebels_and_landless(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self.v2_snapshot(pathlib.Path(tmp) / "state.tsv")
+            factions = state["factions"]
+            factions["rom_rome"]["wars"] = 4
+            factions["rom_ptolemaics"]["wars"] = 1
+            for key in ["rom_slaves", "rebels", "rom_landless"]:
+                factions[key] = dict(factions["rom_ptolemaics"])
+            factions["rom_landless"]["regions"] = 0
+            for key in ["rom_slaves", "rebels", "rom_landless"]:
+                state["treaties"]["rom_rome"][key] = [agent.WAR]
+            # Reverse-only or bilateral observations count the same real war once.
+            state["treaties"]["rom_seleucid"] = {"rom_rome": [agent.WAR]}
+            wars = agent.observed_strategic_wars(state)
+            self.assertEqual(wars["rom_rome"], ["rom_seleucid"])
+            self.assertEqual(wars["rom_seleucid"], ["rom_rome"])
+            self.assertEqual(wars["rom_ptolemaics"], [])
+            view = agent.perspective(state, "rom_rome", [])
+            self.assertEqual(view["own"]["wars"], 1)
+            self.assertEqual(view["own"]["war_opponents"], ["rom_seleucid"])
+            self.assertEqual(view["known_factions"]["rom_ptolemaics"]["reported_war_count"], 0)
+            self.assertEqual(factions["rom_rome"]["wars"], 4)  # raw data unchanged
+            # Legacy/unavailable treaty evidence must not manufacture zero wars.
+            self.assertIsNone(agent.observed_strategic_wars(self.state)["rom_rome"])
 
     def test_treaty_actions_fail_closed(self):
         with tempfile.TemporaryDirectory() as d:
@@ -268,6 +293,7 @@ class Tests(unittest.TestCase):
             self.assertIn("Do not follow a fixed enemy list", prompt)
             self.assertIn("If declare_war is allowed", prompt)
             self.assertIn("Do not manufacture wars", prompt)
+            self.assertIn("Rebel and slave uprisings", prompt)
 
     def test_api_error_redacts_key(self):
         args = types.SimpleNamespace(model="gpt-6-luna", url="https://api.openai.com/v1", reasoning_effort="low", temperature=0.2, api_timeout=60)

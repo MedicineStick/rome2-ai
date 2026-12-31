@@ -163,10 +163,41 @@ def parse_snapshot(raw):
     return data
 
 
+def observed_strategic_wars(data):
+    """Count observed wars against active territorial factions, not engine pseudo-enemies.
+
+    Each bilateral war is counted once, even if both factions report it.
+    Return None when the raw count is nonzero but no usable treaty evidence
+    exists. Observations are a lower bound, not proof of every engine war.
+    """
+    active = {key for key, faction in data["factions"].items()
+              if faction["regions"] > 0
+              and not set(key.lower().split("_")).intersection({"rebel", "rebels", "slave", "slaves"})}
+    opponents = {key: set() for key in active}
+    evidence = set()
+    for actor, relations in data["treaties"].items():
+        if actor not in active:
+            continue
+        for target, treaties in relations.items():
+            if target not in active or target == actor:
+                continue
+            evidence.update((actor, target))
+            if WAR in treaties:
+                opponents[actor].add(target)
+                opponents[target].add(actor)
+    return {key: sorted(enemies) if key in evidence or data["factions"][key]["wars"] == 0 else None
+            for key, enemies in opponents.items()}
+
+
 def perspective(data, actor, history, allow_war=False, auto_trade=False, require_border=True):
     own = data["factions"].get(actor)
     if not own or own["human"] or own["regions"] < 1:
         raise ValueError("Actor must be an active non-human faction: " + actor)
+    observed_wars = observed_strategic_wars(data)
+    own = dict(own)  # Keep the raw engine counts intact in the archived snapshot.
+    own_enemies = observed_wars.get(actor)
+    own["wars"] = None if own_enemies is None else len(own_enemies)
+    own["war_opponents"] = own_enemies
     neighbors = {}
     for target, attitude in data["attitudes"].get(actor, {}).items():
         other = data["factions"].get(target)
@@ -176,8 +207,10 @@ def perspective(data, actor, history, allow_war=False, auto_trade=False, require
             permitted = ["stance"]
             if data["version"] == "R2AI2":
                 treaties = data["treaties"].get(actor, {}).get(target)
+                target_enemies = observed_wars.get(target)
                 info.update(human=other["human"], reported_force_count=other["forces"],
-                            reported_war_count=other["wars"], reported_ally_count=other["allies"],
+                            reported_war_count=None if target_enemies is None else len(target_enemies),
+                            reported_ally_count=other["allies"],
                             treaties=treaties, at_war=None if treaties is None else WAR in treaties,
                             shares_region_border=data["neighbors"].get(actor, {}).get(target))
                 if treaties is not None:
@@ -261,7 +294,13 @@ def llm(view, args):
         "Look for realistic expansion opportunities: reachable rivals with few regions or forces, "
         "rivals distracted by other wars, exposed neighbors, and favorable relative resources or security. "
         "Compare your existing wars, forces, food, treasury and allies with the target's reported region, "
-        "force, war and ally counts. Counts are incomplete proxies; do not assume military superiority "
+        "force, war and ally counts. own.wars and reported_war_count are counts of observed wars against "
+        "active territorial factions only; own.war_opponents lists those opponents. Rebel and slave uprisings "
+        "are not geopolitical fronts and must not be counted as such. These counts are lower bounds "
+        "from observed treaties, not exhaustive engine counts; null means no reliable count. "
+        "Use the current counts rather than older counts mentioned in previous proposals. "
+        "Do not assume zero proves total peace if observations are incomplete. Counts are incomplete "
+        "proxies; do not assume military superiority "
         "or invent specific geography, army positions, alliance partners or access routes. "
         "If declare_war is allowed and a credible offensive opportunity outweighs its cost, choose it "
         "rather than settling for a hostile stance. Favor manageable conflicts with a plausible territorial "

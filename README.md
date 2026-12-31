@@ -148,7 +148,12 @@ recruitment and military movement.
 The LLM reevaluates current opportunities each turn rather than following
 fixed territorial objectives or predetermined faction enemies. It considers
 its existing fronts, own resources, rough relative force/region counts,
-reported rival war and ally counts, proximity and known treaties. Peace and
+reported rival war and ally counts, proximity and known treaties. War counts
+are derived from observed bilateral treaties with active territorial factions,
+excluding rebels, slaves and landless factions. The original engine count
+remains in the raw snapshot for diagnostics, while the LLM sees only the
+observed strategic count (a lower bound) and its own known war opponents.
+Peace and
 trade are strategic tools, not the sole objectives. If a credible opportunity
 outweighs the risks, it may choose a declaration of war; enable this explicitly
 with `ROME2_ALLOW_WAR_DECLARATIONS=true`. A player faction may be targeted
