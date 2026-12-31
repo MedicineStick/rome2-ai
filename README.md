@@ -99,8 +99,11 @@ mode requires only `./run.sh restart`; no pack reinstall, no Lua path edits.
 Leave the same watcher running to switch between saves under auto mode.
 The live transport is fixed at `runtime/.bridge/`. The watcher copies each
 snapshot to the appropriate campaign folder, plans there, and relays orders
-only if the game still has the same live snapshot. The existing 300-second
-wait window and per-turn duplicate protection remain.
+only if the game still has the same live snapshot. By default the Lua timer
+waits for the planner until the human turn ends; an optional wall-clock
+timeout can be configured using `ROME2_ORDER_WAIT_SECONDS` (0 = no wall-clock
+timeout). Changes to this setting take effect when the generated live Lua
+script is reloaded. Per-turn duplicate protection remains.
 
 If upgrading from the old per-folder watcher, stop it while the game is closed
 using `./run.sh stop --legacy --runtime <old-folder>`. Then install the new
@@ -298,7 +301,11 @@ snapshots. Each dry run is a fresh inference, so a subsequent commit may differ.
 - Manual export/apply remains available. The live Lua integration can export
   and apply automatically while the watcher is running; confirm its callback
   is loaded in Scriptum before relying on it.
-- Exactly one proposed stance per actor per cycle, up to five managed factions.
+- At most one proposed action per active AI actor per cycle. Select any number
+  of eligible faction keys in `ROME2_ACTORS`; no fixed faction limit. LLM calls
+  are sequential, one per selected active faction, so planning time and API
+  usage grow with the number of factions. Wait for planning before ending
+  the human turn. The separate global trade action budget is unchanged.
 - No arbitrary Lua from the model, no unilateral peace/trade, no save editing,
   no human-controlled actors, no battle commands. Direct declarations are opt-in.
 - A model may return a syntactically valid but unwise preference. The rules

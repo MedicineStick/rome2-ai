@@ -1,5 +1,6 @@
 -- Run manually during the human turn, or automatically from the campaign startup hook.
 local root = __BRIDGE_PATH__
+local order_wait_seconds = __ORDER_WAIT_SECONDS__
 local autoload = r2ai_autoload_boot == true
 local function lifecycle(message)
     local file = io.open(root .. "/lifecycle.log", "a")
@@ -115,7 +116,8 @@ consul.console.write("R2AI exported turn " .. turn .. ". Waiting for external pl
 
 end
 
--- Asynchronous, bounded timer. Only accept orders generated for the exact
+-- Asynchronous timer bounded by the human turn (optional wall-clock deadline).
+-- Only accept orders generated for the exact
 -- current export, during the human's turn. Never end turns automatically.
 assert(type(events) == "table" and type(events.FactionTurnStart) == "table"
     and type(events.FactionTurnEnd) == "table" and type(events.TimeTrigger) == "table",
@@ -140,7 +142,7 @@ local function wait_for_orders()
     local ticket = r2ai_pending
     if not ticket or ticket.consumed or not r2ai_live_enabled then return end
     r2ai_live_timer_id = "r2ai_poll_" .. ticket.token
-    r2ai_live_deadline = os.time() + 300
+    r2ai_live_deadline = order_wait_seconds > 0 and (os.time() + order_wait_seconds) or nil
     consul._game():add_time_trigger(r2ai_live_timer_id, 2)
 end
 local function begin()
@@ -172,7 +174,7 @@ r2ai_live_timer = function(context)
     local ok, err = pcall(function()
         local ticket = r2ai_pending
         if not ticket or ticket.consumed then return end
-        if os.time() > r2ai_live_deadline then
+        if r2ai_live_deadline and os.time() > r2ai_live_deadline then
             consul.console.write("R2AI decision timed out; vanilla AI continues.")
             return
         end

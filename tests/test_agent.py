@@ -277,6 +277,49 @@ class Tests(unittest.TestCase):
                 agent.llm(self.view, args)
             self.assertNotIn("sk-private-test", str(caught.exception))
 
+    def test_more_than_five_managed_factions(self):
+        # Simulate a full roster, not just the eight configured factions.
+        actors = ["rom_ai_" + str(i) for i in range(114)]
+        parser = argparse.ArgumentParser()
+        agent.add_config_arguments(parser)
+        args = parser.parse_args(["--actors", *actors, "--backend", "rules",
+                                  "--global-trade", "false"])
+        agent.validate_config(parser, args)
+        with tempfile.TemporaryDirectory() as tmp:
+            args.runtime = pathlib.Path(tmp)
+            args.snapshot = None
+            args.list = False
+            args.commit = True
+            args.global_only = False
+            rows = ["R2AI1\t15\t1234567890-1", "F\trom_human\t1\t2\t1\t1000\t1\t0\t0"]
+            for actor in actors:
+                rows.append(f"F\t{actor}\t0\t1\t1\t1000\t1\t0\t0")
+                rows.append(f"A\t{actor}\trom_human\t10")
+            (args.runtime / "state.tsv").write_text("\n".join(rows) + "\n")
+            args.actors.append(actors[0])  # duplicates remain one decision per actor
+            with patch("sys.stdout", new=io.StringIO()):
+                agent.run(args)
+            orders = (args.runtime / "orders.tsv").read_text().splitlines()[1:]
+            self.assertEqual(len(orders), 114)
+            self.assertEqual({line.split("\t")[0] for line in orders}, set(actors))
+            self.assertEqual(len((args.runtime / "memory.jsonl").read_text().splitlines()), 114)
+
+    def test_setup_unlimited_wait_and_roster_validation(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"ROME2_ORDER_WAIT_SECONDS": "0"}):
+            path = pathlib.Path(tmp)
+            agent.setup(path)
+            live = (path / "r2ai_live.lua").read_text()
+            self.assertIn("local order_wait_seconds = 0", live)
+            self.assertIn("r2ai_live_deadline and os.time()", live)
+            for name in ["r2ai_apply.lua", "r2ai_apply_verified.lua"]:
+                script = (path / name).read_text()
+                self.assertIn("#requested <= active_ai_count", script)
+                self.assertIn("not used[a]", script)
+                self.assertNotIn("#requested <= 5", script)
+            with patch.dict(os.environ, {"ROME2_ORDER_WAIT_SECONDS": "120"}):
+                agent.setup(path)
+                self.assertIn("local order_wait_seconds = 120", (path / "r2ai_live.lua").read_text())
+
     def test_setup(self):
         with tempfile.TemporaryDirectory() as d:
             p = pathlib.Path(d)

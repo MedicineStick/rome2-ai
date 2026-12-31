@@ -39,7 +39,7 @@ def load_env():
     allowed = {"OPENAI_API_KEY", "OPENAI_BASE_URL", "ROME2_MODEL", "ROME2_API_KEY",
                "ROME2_ACTORS", "ROME2_BACKEND", "ROME2_REASONING_EFFORT",
                "ROME2_RUNTIME", "ROME2_CAMPAIGN_MODE", "ROME2_CONSUL_PACK", "ROME2_API_TIMEOUT", "ROME2_TEMPERATURE",
-               "ROME2_POLL_SECONDS", "ROME2_RETRY_SECONDS", "ROME2_MAX_ATTEMPTS",
+               "ROME2_POLL_SECONDS", "ROME2_RETRY_SECONDS", "ROME2_MAX_ATTEMPTS", "ROME2_ORDER_WAIT_SECONDS",
                "ROME2_ALLOW_WAR_DECLARATIONS", "ROME2_AI_TRADE_AUTO_ACCEPT",
                "ROME2_AI_TRADE_REQUIRE_BORDER", "ROME2_GLOBAL_TRADE", "ROME2_GLOBAL_TRADE_MAX_PER_TURN"}
     for raw in path.read_text(encoding="utf-8").splitlines():
@@ -102,8 +102,6 @@ def validate_config(parser, args):
     if args.actors:
         if any(not KEY.fullmatch(a) for a in args.actors):
             parser.error("invalid faction key in actors")
-        if len(set(args.actors)) > 5:
-            parser.error("at most five managed factions")
     if args.global_trade_max_per_turn > 20:
         parser.error("global trade budget cannot exceed 20")
     if not 0 <= args.temperature <= 2:
@@ -432,8 +430,12 @@ def setup(runtime):
     runtime.mkdir(parents=True, exist_ok=True)
     # Lua quoted-string encoding. Paths may contain spaces.
     quoted = '"' + str(runtime.resolve()).replace("\\", "\\\\").replace('"', '\\"') + '"'
+    wait = int(os.environ.get("ROME2_ORDER_WAIT_SECONDS", "0"))
+    if wait < 0:
+        raise ValueError("ROME2_ORDER_WAIT_SECONDS must be a nonnegative integer")
     for template in sorted((ROOT / "lua").glob("*.lua")):
-        atomic(runtime / template.name, template.read_text().replace("__BRIDGE_PATH__", quoted))
+        atomic(runtime / template.name, template.read_text()
+               .replace("__BRIDGE_PATH__", quoted).replace("__ORDER_WAIT_SECONDS__", str(wait)))
     print("Generated Scriptum scripts and bridge directory:", runtime.resolve())
 
 
@@ -451,8 +453,6 @@ def run(args):
     if not args.actors and not global_enabled:
         raise ValueError("Select faction keys with --actors (use --list first)")
     actors = [] if global_only else list(dict.fromkeys(args.actors or []))
-    if len(actors) > 5:
-        raise ValueError("MVP supports at most five managed factions")
     memory = runtime / "memory.jsonl"
     records, orders = [], []
     for actor in actors:

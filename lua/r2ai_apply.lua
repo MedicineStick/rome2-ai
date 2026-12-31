@@ -14,13 +14,18 @@ for line in file:lines() do
 end
 file:close()
 assert(header == "R2AI1\t" .. turn .. "\t" .. ticket.token, "Stale or unrelated orders")
-assert(#requested <= 5, "Too many orders")
 local active, used = {}, {}
 local factions = model:world():faction_list()
 for i=0,factions:num_items()-1 do
     local f = factions:item_at(i)
     if f:name() ~= "rebels" and f:region_list():num_items() > 0 then active[f:name()] = f end
 end
+-- Bound by the actual game roster, not a fixed faction-count limit.
+local active_ai_count = 0
+for _,f in pairs(active) do
+    if not f:is_human() then active_ai_count = active_ai_count + 1 end
+end
+assert(#requested <= active_ai_count, "More orders than active AI factions")
 for _,order in ipairs(requested) do
     local a,b,s = order.actor,order.target,order.stance
     assert(a and b and a ~= b and active[a] and active[b], "Invalid faction")

@@ -27,7 +27,6 @@ for line in file:lines() do
 end
 file:close()
 assert(header == version .. "\t" .. turn .. "\t" .. ticket.token, "Stale or unrelated orders")
-assert(#requested <= 5, "Too many managed orders")
 assert(#global_orders <= 20 and (#global_orders == 0 or ticket.global_trade), "Global trade not enabled or budget exceeded")
 local function factions_now(current_model)
     local active = {}
@@ -93,6 +92,12 @@ local function shares_border(a, b)
     return ok and result
 end
 local active, used = factions_now(model), {}
+-- Bound by the actual game roster, not a fixed faction-count limit.
+local active_ai_count = 0
+for _,f in pairs(active) do
+    if not f:is_human() then active_ai_count = active_ai_count + 1 end
+end
+assert(#requested <= active_ai_count, "More orders than active AI factions")
 for _,order in ipairs(requested) do
     local a,b,s,action = order.actor,order.target,order.stance,order.action
     assert(a and b and a ~= b and active[a] and active[b], "Invalid faction")
