@@ -45,6 +45,187 @@ class Tests(unittest.TestCase):
     def test_abstain(self):
         agent.validate({"target": None, "stance": 0, "reason": "wait"}, self.view)
 
+    def v2_snapshot(self, path):
+        data = (ROOT / "examples/state.tsv").read_text().replace("R2AI1", "R2AI2", 1)
+        data += ("T\trom_rome\trom_seleucid\tcurrent_treaty_at_war\n"
+                 "T\trom_rome\trom_ptolemaics\t\n"
+                 "N\trom_rome\trom_seleucid\t1\n"
+                 "N\trom_rome\trom_ptolemaics\t0\n")
+        path.write_text(data)
+        return agent.snapshot(path)
+
+    def test_v2_treaty_and_border_observations(self):
+        with tempfile.TemporaryDirectory() as d:
+            s = self.v2_snapshot(pathlib.Path(d) / "state.tsv")
+            view = agent.perspective(s, "rom_rome", [])
+            enemy = view["known_factions"]["rom_seleucid"]
+            self.assertTrue(enemy["at_war"])
+            self.assertTrue(enemy["shares_region_border"])
+            self.assertTrue(enemy["human"])
+            self.assertEqual(enemy["reported_force_count"], 5)
+            self.assertNotIn("treasury", enemy)
+            self.assertIn("propose_peace", enemy["allowed_actions"])
+            self.assertNotIn("propose_trade", enemy["allowed_actions"])
+            neutral = view["known_factions"]["rom_ptolemaics"]
+            self.assertFalse(neutral["at_war"])
+            self.assertFalse(neutral["shares_region_border"])
+            self.assertIn("propose_trade", neutral["allowed_actions"])
+            self.assertNotIn("declare_war", neutral["allowed_actions"])
+            enabled = agent.perspective(s, "rom_rome", [], allow_war=True)
+            self.assertIn("declare_war", enabled["known_factions"]["rom_ptolemaics"]["allowed_actions"])
+
+    def test_treaty_actions_fail_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            s = self.v2_snapshot(pathlib.Path(d) / "state.tsv")
+            view = agent.perspective(s, "rom_rome", [])
+            peace = {"action": "propose_peace", "target": "rom_seleucid", "stance": 1, "reason": "consolidate"}
+            self.assertEqual(agent.validate(peace, view), peace)
+            for invalid in (dict(peace, target="rom_ptolemaics"), dict(peace, stance=-1),
+                            dict(peace, action="propose_trade"), dict(peace, action="declare_war", stance=-1)):
+                with self.assertRaises(ValueError):
+                    agent.validate(invalid, view)
+            legacy = agent.perspective(self.state, "rom_rome", [])
+            with self.assertRaises(ValueError):
+                agent.validate(peace, legacy)
+
+    def test_v2_commit_queues_proposal_not_agreement(self):
+        with tempfile.TemporaryDirectory() as d:
+            runtime = pathlib.Path(d)
+            s = self.v2_snapshot(runtime / "state.tsv")
+            args = types.SimpleNamespace(runtime=runtime, snapshot=None, list=False,
+                        actors=["rom_rome"], backend="llm", commit=True, allow_war_declarations=False)
+            peace = {"action": "propose_peace", "target": "rom_seleucid", "stance": 1, "reason": "end costly war"}
+            with patch("agent.llm", return_value=peace):
+                agent.run(args)
+            self.assertEqual((runtime / "orders.tsv").read_text(),
+                             "R2AI2\t15\t1234567890-1\nrom_rome\trom_seleucid\t1\tpropose_peace\n")
+            record = json.loads((runtime / "memory.jsonl").read_text())
+            self.assertTrue(record["observed_relation"]["at_war"])
+            self.assertEqual(record["action"], "propose_peace")
+
+    def test_easy_trade_promotes_stance_and_guards_consent(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = self.v2_snapshot(pathlib.Path(d) / "state.tsv")
+            target = "rom_ptolemaics"
+            state["trade_available"] = {"rom_rome": True, target: True, "rom_seleucid": True}
+            state["treaties"][target] = {"rom_rome": []}
+            state["neighbors"]["rom_rome"][target] = True
+            stance = {"target": target, "stance": 1, "reason": "cooperate"}
+            view = agent.perspective(state, "rom_rome", [], auto_trade=True)
+            decision, wire, source = agent.apply_trade_policy(stance, view)
+            self.assertEqual(agent.validate(decision, view)["action"], "propose_trade")
+            self.assertEqual(wire, "propose_trade_auto_border")
+            self.assertEqual(source, "trade_policy_upgraded_friendly_stance")
+            explicit = dict(stance, action="propose_trade")
+            self.assertEqual(agent.apply_trade_policy(explicit, view)[2], "llm_trade_offer")
+            for negative in (dict(stance, stance=-1), dict(stance, action="seek_alliance")):
+                self.assertEqual(agent.apply_trade_policy(negative, view)[0], negative)
+            off = agent.perspective(state, "rom_rome", [], auto_trade=False)
+            self.assertEqual(agent.apply_trade_policy(stance, off)[1], "stance")
+            state["neighbors"]["rom_rome"][target] = False
+            strict = agent.perspective(state, "rom_rome", [], auto_trade=True)
+            self.assertEqual(agent.apply_trade_policy(stance, strict)[1], "stance")
+            broad = agent.perspective(state, "rom_rome", [], auto_trade=True, require_border=False)
+            self.assertEqual(agent.apply_trade_policy(stance, broad, False)[1], "propose_trade_auto")
+            state["neighbors"]["rom_rome"][target] = True
+            for condition in (agent.WAR, agent.TRADE, "current_treaty_trade_embargoed"):
+                state["treaties"][target]["rom_rome"] = [condition]
+                blocked = agent.perspective(state, "rom_rome", [], auto_trade=True)
+                self.assertFalse(blocked["known_factions"][target]["ai_trade_auto_accept"])
+                self.assertNotIn("propose_trade", blocked["known_factions"][target]["allowed_actions"])
+            state["treaties"][target]["rom_rome"] = []
+            state["trade_available"][target] = False
+            blocked = agent.perspective(state, "rom_rome", [], auto_trade=True)
+            self.assertFalse(blocked["known_factions"][target]["ai_trade_auto_accept"])
+            state["trade_available"][target] = True
+            state["factions"][target]["human"] = True
+            human = agent.perspective(state, "rom_rome", [], auto_trade=True)
+            self.assertEqual(agent.apply_trade_policy(explicit, human)[1], "propose_trade")
+            self.assertIsNone(agent.apply_trade_policy(explicit, human)[2])
+
+    def test_v2_easy_trade_commit_wire_and_route_rows(self):
+        with tempfile.TemporaryDirectory() as d:
+            runtime = pathlib.Path(d)
+            path = runtime / "state.tsv"
+            self.v2_snapshot(path)
+            raw = path.read_text().replace("N\trom_rome\trom_ptolemaics\t0", "N\trom_rome\trom_ptolemaics\t1")
+            path.write_text(raw + "T\trom_ptolemaics\trom_rome\t\nG\trom_rome\t1\nG\trom_ptolemaics\t1\n")
+            args = types.SimpleNamespace(runtime=runtime, snapshot=None, list=False,
+                        actors=["rom_rome"], backend="llm", commit=True, allow_war_declarations=False,
+                        ai_trade_auto_accept=True, ai_trade_require_border=True)
+            stance = {"target": "rom_ptolemaics", "stance": 1, "reason": "cooperate"}
+            with patch("agent.llm", return_value=stance):
+                agent.run(args)
+            self.assertEqual((runtime / "orders.tsv").read_text(),
+                "R2AI2\t15\t1234567890-1\nrom_rome\trom_ptolemaics\t1\tpropose_trade_auto_border\n")
+            record = json.loads((runtime / "memory.jsonl").read_text())
+            self.assertEqual(record["trade_policy"], "trade_policy_upgraded_friendly_stance")
+            self.assertEqual(record["action"], "propose_trade")
+
+    def global_state(self, path):
+        text = (ROOT / "examples/state_v2.tsv").read_text()
+        if "C\tglobal_trade\t1\n" not in text:
+            text += "C\tglobal_trade\t1\n"
+        text += ("F\trom_syracuse\t0\t2\t3\t7000\t4\t0\t0\n"
+                 "G\trom_syracuse\t1\nG\trom_parthia\t1\n"
+                 "T\trom_syracuse\trom_parthia\t\nT\trom_parthia\trom_syracuse\t\n"
+                 "N\trom_syracuse\trom_parthia\t1\n"
+                 "T\trom_syracuse\trom_seleucid\t\nT\trom_seleucid\trom_syracuse\t\n"
+                 "N\trom_syracuse\trom_seleucid\t1\n")
+        path.write_text(text)
+        return agent.snapshot(path)
+
+    def test_global_trade_plans_unmanaged_pairs_without_attitudes(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = self.global_state(pathlib.Path(d)/"state.tsv")
+            plans = agent.plan_global_trades(state, [], True, 10)
+            keys = {frozenset((r["actor"],r["target"])) for r in plans}
+            self.assertIn(frozenset(("rom_syracuse","rom_parthia")), keys)
+            self.assertIn(frozenset(("rom_rome","rom_ptolemaics")), keys)
+            self.assertFalse(any("rom_seleucid" in pair for pair in keys))
+            self.assertEqual(len({f for pair in keys for f in pair}),2*len(keys))
+            self.assertEqual(len(agent.plan_global_trades(state, [], True, 1)),1)
+            self.assertEqual(agent.plan_global_trades(dict(state,global_trade_capable=False),[],True,10),[])
+
+    def test_global_trade_excludes_conflicts_and_unconfirmed_treaties(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = self.global_state(pathlib.Path(d)/"state.tsv")
+            conflict = [{"actor":"rom_parthia","target":"rom_syracuse","stance":-1,"action":"declare_war"}]
+            pairs = lambda plans: {frozenset((r["actor"],r["target"])) for r in plans}
+            forbidden = frozenset(("rom_syracuse","rom_parthia"))
+            self.assertNotIn(forbidden,pairs(agent.plan_global_trades(state,conflict,True,10)))
+            for treaty in (agent.WAR,agent.TRADE,"current_treaty_embargoing_trade"):
+                state["treaties"]["rom_syracuse"]["rom_parthia"] = [treaty]
+                self.assertNotIn(forbidden,pairs(agent.plan_global_trades(state,[],True,10)))
+            state["treaties"]["rom_syracuse"].pop("rom_parthia")
+            self.assertNotIn(forbidden,pairs(agent.plan_global_trades(state,[],True,10)))
+
+    def test_global_trade_only_commit_never_calls_llm(self):
+        with tempfile.TemporaryDirectory() as d:
+            runtime = pathlib.Path(d)
+            self.global_state(runtime/"state.tsv")
+            args = types.SimpleNamespace(runtime=runtime, snapshot=None, list=False,
+                actors=["rom_rome"], backend="llm", commit=True, global_only=True,
+                global_trade=True, global_trade_max_per_turn=10, ai_trade_require_border=True)
+            with patch("agent.llm", side_effect=AssertionError("unexpected LLM call")) as mock:
+                agent.run(args)
+                mock.assert_not_called()
+            orders = (runtime/"orders.tsv").read_text()
+            self.assertIn("rom_parthia\trom_syracuse\t1\tglobal_trade_border",orders)
+            self.assertIn("rom_ptolemaics\trom_rome\t1\tglobal_trade_border",orders)
+
+    def test_global_trade_survives_llm_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            runtime = pathlib.Path(d)
+            self.global_state(runtime/"state.tsv")
+            args = types.SimpleNamespace(runtime=runtime, snapshot=None, list=False,
+                actors=["rom_rome"], backend="llm", commit=True, global_only=False,
+                global_trade=True, global_trade_max_per_turn=10, ai_trade_require_border=True,
+                allow_war_declarations=False)
+            with patch("agent.llm", side_effect=ValueError("simulated provider failure")):
+                agent.run(args)
+            self.assertIn("global_trade_border",(runtime/"orders.tsv").read_text())
+
     def test_configuration_defaults_and_overrides(self):
         settings = {"ROME2_ACTORS": "rom_parthia, rom_baktria, rom_rome",
                     "ROME2_BACKEND": "llm", "ROME2_REASONING_EFFORT": "low",

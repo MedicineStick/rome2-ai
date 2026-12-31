@@ -26,13 +26,47 @@ From a normal Mac terminal:
 `./run.sh watch` starts the watcher in the foreground (Ctrl-C stops it).
 For a detached watcher, stop first, then run
 `nohup ./run.sh watch >> runtime/watch.log 2>&1 &`.
-For automatic turn integration, load the generated `runtime/r2ai_live.lua`
-through Consul Scriptum while a single-player campaign is loaded. It invokes
-`r2ai_apply_verified.lua` from the same runtime directory.
-Do not change `ROME2_RUNTIME` without also regenerating/reconfiguring the
-in-game Lua bridge to point at that directory. The existing Lua bridge has
-its own 300-second wait window. The watcher skips human-controlled or dead
-factions and does not replay an already queued turn.
+### Automatic recovery after loading a save (experimental)
+
+Rome II resets campaign Lua variables and callbacks when reloading a save or
+returning from battle. A manually invoked bridge therefore stops exporting
+until reinstalled in the new Lua environment.
+
+For persistent registration, close Rome II completely, then run from your
+normal terminal:
+
+    ./run.sh autoload-install
+    ./run.sh autoload-status
+    ./run.sh restart
+
+The installer appends the original R2AI hook to the startup script inside
+your locally installed Consul Scriptum Workshop pack, keeping a byte-for-byte
+backup beside it. It supports only the verified dependency-free PFH4 layout,
+refuses unexpected formats, and never distributes the mod pack. The install
+is idempotent. For inspection only, `./run.sh autoload-prepare` writes a
+verified patched copy under the ignored runtime directory without touching
+the Workshop pack. Set `ROME2_CONSUL_PACK` in .env or pass `--pack` if the
+actual loaded pack is in a different location. Steam may replace a modified
+Workshop pack on update; run status and install again after updates, with the
+game closed. To undo the hook, close the game and run `./run.sh autoload-restore`.
+
+On campaign startup the hook registers the live bridge on
+`FirstTickAfterWorldCreated`. It deliberately waits for the next human
+`FactionTurnStart` before exporting or applying orders: loading midway through
+a turn or returning from battle does not establish a safe human-turn context.
+The manual fallback, used only during your own turn, is
+`dofile("/absolute/runtime/path/r2ai_live.lua")` in Consul Scriptum.
+
+Check `runtime/lifecycle.log` for startup registration and exports and
+`runtime/watch.log` (when running the watcher with nohup) for planning and
+snapshot gaps. If the game does not load the hook, restore the pack and use
+the manual fallback. Save-reload behavior still needs a real in-game test.
+The hook does not end turns, edit saves, or change the watcher configuration.
+
+Do not change `ROME2_RUNTIME` without regenerating the scripts and reinstalling
+the hook with the game closed. The existing Lua bridge has a 300-second wait
+window. The watcher skips human-controlled or dead factions and does not
+replay an already queued turn.
 
 ## Quick offline demo (no game, no model, no API key)
 
@@ -55,11 +89,83 @@ its own resources, a list of known eligible factions, the available attitude
 scores, and prior proposals. Rival private resources are omitted, although
 region counts are treated as public information in this prototype.
 
-The only supported command is a native strategic-stance promotion from -2 to +2
-(or abstain). A stance is a preference, not a treaty or declared war. The
-reference's interpretation of attitude direction is uncertain; the agent is
-told not to infer bilateral war status from it. The native AI retains control
-of all diplomacy execution, battles, recruitment and movement.
+The legacy bridge (R2AI1) supports strategic stance only. The experimental
+live R2AI2 bridge also exports current treaties and region-border observations,
+and lets agents propose peace or trade agreements, seek a native alliance,
+or (if explicitly enabled) declare war. It reports army/fleet counts, not
+exact military strength, and keeps rival treasuries and food private. An
+attitude is not a treaty. The native AI retains control of battles,
+recruitment and military movement.
+
+### Diplomatic offers (experimental R2AI2)
+
+Save the campaign before reloading the bridge. Run `./run.sh setup` and restart
+the watcher, then load the generated `runtime/r2ai_live.lua` in Scriptum.
+The next new turn exports R2AI2; R2AI1 remains supported for stance-only planning.
+With R2AI2, the AI can make an offer against an observed eligible target.
+Test with a synthetic state, without affecting the campaign:
+
+    ./run.sh test --snapshot examples/state_v2.tsv --actors rom_rome
+
+* Human-targeted peace/trade offers appear as custom messages in the Scriptum
+  console after the planner applies the proposed stance. They do not invoke
+  the game's native diplomatic offer popup.
+* Run `r2ai_list_offers()` to list offers, `r2ai_accept_offer("rom_rome")`
+  to explicitly accept Rome's current offer, or
+  `r2ai_decline_offer("rom_rome")` to decline it.
+  An offer expires at the end of your turn or on a new export.
+* Accepted offers invoke the engine's scripted peace/trade command after
+  rechecking both parties and treaty state. Two managed AI factions must
+  independently propose the same agreement in the same turn before it can
+  be executed; otherwise only their native stance is encouraged.
+* Alliance intent only promotes a friendly stance (no verified native alliance
+  proposal command). War declarations are off unless
+  `ROME2_ALLOW_WAR_DECLARATIONS=true` in .env; a declaration is unilateral
+  by nature. No direct player-controlled actor orders are accepted.
+* Engine commands are queued, not confirmed immediately. The following
+  snapshot shows actual treaties. Memory records actions as proposals, and
+  records the observed relation at proposal time.
+
+### Cooperative AI trade policy
+
+`ROME2_AI_TRADE_AUTO_ACCEPT=true` is the default. A friendly LLM stance toward
+an eligible AI faction is upgraded into a trade offer, and a new AI trade offer
+is automatically accepted by policy without requiring simultaneous reciprocal
+LLM decisions. This applies even if the recipient is unmanaged by the sidecar.
+The system verifies neither faction is human, both are at peace, neither has an
+existing agreement or embargo, and both report an unused potential trade route.
+By default `ROME2_AI_TRADE_REQUIRE_BORDER=true` additionally requires adjacent
+regions for automatic trade. Set it to false to allow more distant partners,
+including potential maritime routes. The API reports general trade-route
+availability, not a verified route for a specific faction pair. The border
+check is a conservative proxy, not proof. Reciprocal AI offers and explicitly
+accepted human offers still require available trade routes. Peace still requires
+reciprocal consent or explicit player acceptance. Log records distinguish
+LLM-chosen trade from policy-upgraded stances.
+
+### Global economic policy (no additional LLM calls)
+
+`ROME2_GLOBAL_TRADE=true` evaluates all active AI factions, including those not
+listed in ROME2_ACTORS. Each turn it deterministically matches up to
+`ROME2_GLOBAL_TRADE_MAX_PER_TURN=10` eligible pairs (maximum configurable 20),
+at most one global agreement per participating faction. It excludes human
+players, wars, embargoes, existing agreements, unknown bilateral treaty state,
+and conflicts with managed diplomatic decisions. Both sides must report a
+potential new trade route. `ROME2_AI_TRADE_REQUIRE_BORDER` also applies to global
+trade. It does not change diplomatic stance or call the LLM; one failed LLM
+decision cannot prevent the global pass in a committed live cycle.
+
+New bridge snapshots advertise global-trade support and export treaty data
+independently of reported attitude; older snapshots safely omit this policy
+until the bridge is reloaded. Test the global economy without paid calls using
+`./run.sh test --global-only` after a new supported snapshot is exported.
+These are queued game commands, not verified outcomes.
+
+The community [Rome II scripting reference](https://consulscriptum.com/reference/rome2-campaign-api)
+documents treaty_details, adjacent_region_list, force_make_peace,
+force_make_trade_agreement and force_declare_war; it does not document
+a method to open a native diplomatic offer popup. The R2AI2 live integration
+must be tested in a disposable campaign.
 
 ## First in-game experiment (requires compatibility testing)
 
@@ -137,8 +243,8 @@ snapshots. Each dry run is a fresh inference, so a subsequent commit may differ.
   and apply automatically while the watcher is running; confirm its callback
   is loaded in Scriptum before relying on it.
 - Exactly one proposed stance per actor per cycle, up to five managed factions.
-- No arbitrary Lua execution from the model, no forced peace/war, no save
-  editing, no human-controlled actors, no battle commands.
+- No arbitrary Lua from the model, no unilateral peace/trade, no save editing,
+  no human-controlled actors, no battle commands. Direct declarations are opt-in.
 - A model may return a syntactically valid but unwise preference. The rules
   baseline is intentionally conservative. No policy effectiveness or balance
   improvement has been demonstrated.

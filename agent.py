@@ -13,6 +13,11 @@ import urllib.parse
 KEY = re.compile(r"^[A-Za-z0-9_]+$")
 TOKEN = re.compile(r"^[0-9]+-[0-9]+$")
 STANCES = {-2, -1, 0, 1, 2}
+ACTIONS = {"stance", "propose_peace", "propose_trade", "seek_alliance", "declare_war"}
+WAR = "current_treaty_at_war"
+TRADE = "current_treaty_trade_agreement"
+EMBARGOES = {"current_treaty_trade_embargoed", "current_treaty_embargoing_trade"}
+ALLIANCES = {"current_treaty_defensive_alliance", "current_treaty_military_alliance"}
 PERSONALITIES = {
     "rom_ptolemaics": "Protect trade and the Nile; prioritize stability and regional security.",
     "rom_parthia": "Protect independence and avoid costly multi-front conflicts.",
@@ -29,8 +34,10 @@ def load_env():
         return
     allowed = {"OPENAI_API_KEY", "OPENAI_BASE_URL", "ROME2_MODEL", "ROME2_API_KEY",
                "ROME2_ACTORS", "ROME2_BACKEND", "ROME2_REASONING_EFFORT",
-               "ROME2_RUNTIME", "ROME2_API_TIMEOUT", "ROME2_TEMPERATURE",
-               "ROME2_POLL_SECONDS", "ROME2_RETRY_SECONDS", "ROME2_MAX_ATTEMPTS"}
+               "ROME2_RUNTIME", "ROME2_CONSUL_PACK", "ROME2_API_TIMEOUT", "ROME2_TEMPERATURE",
+               "ROME2_POLL_SECONDS", "ROME2_RETRY_SECONDS", "ROME2_MAX_ATTEMPTS",
+               "ROME2_ALLOW_WAR_DECLARATIONS", "ROME2_AI_TRADE_AUTO_ACCEPT",
+               "ROME2_AI_TRADE_REQUIRE_BORDER", "ROME2_GLOBAL_TRADE", "ROME2_GLOBAL_TRADE_MAX_PER_TURN"}
     for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -58,6 +65,12 @@ def positive_int(value):
     return value
 
 
+def bool_setting(value):
+    if value.lower() not in {"true", "false"}:
+        raise argparse.ArgumentTypeError("must be true or false")
+    return value.lower() == "true"
+
+
 def add_config_arguments(parser):
     """Shared settings: explicit CLI > environment > project .env > defaults."""
     parser.add_argument("--runtime", type=pathlib.Path,
@@ -69,6 +82,11 @@ def add_config_arguments(parser):
     parser.add_argument("--reasoning-effort", choices=["none", "low", "medium", "high", "xhigh", "max"], default=os.environ.get("ROME2_REASONING_EFFORT", "low"))
     parser.add_argument("--api-timeout", type=positive_float, default=os.environ.get("ROME2_API_TIMEOUT", "60"))
     parser.add_argument("--temperature", type=float, default=os.environ.get("ROME2_TEMPERATURE", "0.2"))
+    parser.add_argument("--allow-war-declarations", type=bool_setting, default=os.environ.get("ROME2_ALLOW_WAR_DECLARATIONS", "false"))
+    parser.add_argument("--ai-trade-auto-accept", type=bool_setting, default=os.environ.get("ROME2_AI_TRADE_AUTO_ACCEPT", "true"))
+    parser.add_argument("--ai-trade-require-border", type=bool_setting, default=os.environ.get("ROME2_AI_TRADE_REQUIRE_BORDER", "true"))
+    parser.add_argument("--global-trade", type=bool_setting, default=os.environ.get("ROME2_GLOBAL_TRADE", "true"))
+    parser.add_argument("--global-trade-max-per-turn", type=positive_int, default=os.environ.get("ROME2_GLOBAL_TRADE_MAX_PER_TURN", "10"))
 
 
 def validate_config(parser, args):
@@ -81,6 +99,8 @@ def validate_config(parser, args):
             parser.error("invalid faction key in actors")
         if len(set(args.actors)) > 5:
             parser.error("at most five managed factions")
+    if args.global_trade_max_per_turn > 20:
+        parser.error("global trade budget cannot exceed 20")
     if not 0 <= args.temperature <= 2:
         parser.error("temperature must be between 0 and 2")
 
@@ -90,9 +110,9 @@ def snapshot(path):
     if not rows:
         raise ValueError("Empty snapshot")
     version, turn, token = rows[0].split("\t")
-    if version != "R2AI1" or not TOKEN.fullmatch(token) or int(turn) < 1:
+    if version not in {"R2AI1", "R2AI2"} or not TOKEN.fullmatch(token) or int(turn) < 1:
         raise ValueError("Invalid snapshot header")
-    data = {"turn": int(turn), "token": token, "factions": {}, "attitudes": {}}
+    data = {"version": version, "turn": int(turn), "token": token, "factions": {}, "attitudes": {}, "treaties": {}, "neighbors": {}, "trade_available": {}, "global_trade_capable": False}
     for row in rows[1:]:
         parts = row.split("\t")
         if parts[0] == "F" and len(parts) == 9:
@@ -107,12 +127,32 @@ def snapshot(path):
             if not KEY.fullmatch(actor) or not KEY.fullmatch(target):
                 raise ValueError("Invalid attitude key")
             data["attitudes"].setdefault(actor, {})[target] = int(attitude)
+        elif version == "R2AI2" and parts[0] == "T" and len(parts) == 4:
+            _, actor, target, names = parts
+            treaties = names.split(",") if names else []
+            if (not KEY.fullmatch(actor) or not KEY.fullmatch(target) or actor == target
+                or any(not KEY.fullmatch(t) or not t.startswith("current_treaty_") for t in treaties)
+                or target in data["treaties"].get(actor, {})):
+                raise ValueError("Invalid or duplicate treaty row")
+            data["treaties"].setdefault(actor, {})[target] = sorted(set(treaties))
+        elif version == "R2AI2" and parts == ["C", "global_trade", "1"]:
+            data["global_trade_capable"] = True
+        elif version == "R2AI2" and parts[0] == "G" and len(parts) == 3:
+            _, actor, flag = parts
+            if not KEY.fullmatch(actor) or flag not in {"0", "1"} or actor in data["trade_available"]:
+                raise ValueError("Invalid or duplicate trade availability row")
+            data["trade_available"][actor] = flag == "1"
+        elif version == "R2AI2" and parts[0] == "N" and len(parts) == 4:
+            _, actor, target, flag = parts
+            if not KEY.fullmatch(actor) or not KEY.fullmatch(target) or actor == target or flag not in {"0", "1"}:
+                raise ValueError("Invalid adjacency row")
+            data["neighbors"].setdefault(actor, {})[target] = flag == "1"
         else:
             raise ValueError("Malformed snapshot row")
     return data
 
 
-def perspective(data, actor, history):
+def perspective(data, actor, history, allow_war=False, auto_trade=False, require_border=True):
     own = data["factions"].get(actor)
     if not own or own["human"] or own["regions"] < 1:
         raise ValueError("Actor must be an active non-human faction: " + actor)
@@ -120,8 +160,43 @@ def perspective(data, actor, history):
     for target, attitude in data["attitudes"].get(actor, {}).items():
         other = data["factions"].get(target)
         if other and target != actor and other["regions"] > 0:
-            # Do not reveal rival treasuries, forces or food to agents.
-            neighbors[target] = {"reported_attitude": attitude, "regions": other["regions"]}
+            # No private rival treasury or food. Force COUNT is an estimate, not strength.
+            info = {"reported_attitude": attitude, "regions": other["regions"]}
+            permitted = ["stance"]
+            if data["version"] == "R2AI2":
+                treaties = data["treaties"].get(actor, {}).get(target)
+                info.update(human=other["human"], reported_force_count=other["forces"],
+                            treaties=treaties, at_war=None if treaties is None else WAR in treaties,
+                            shares_region_border=data["neighbors"].get(actor, {}).get(target))
+                if treaties is not None:
+                    if WAR in treaties:
+                        permitted.append("propose_peace")
+                    else:
+                        if TRADE not in treaties and not EMBARGOES.intersection(treaties):
+                            permitted.append("propose_trade")
+                        if not ALLIANCES.intersection(treaties):
+                            permitted.append("seek_alliance")
+                        if allow_war and not ALLIANCES.intersection(treaties):
+                            permitted.append("declare_war")
+                own_route = data["trade_available"].get(actor)
+                other_route = data["trade_available"].get(target)
+                reverse = data["treaties"].get(target, {}).get(actor)
+                info.update(own_new_trade_route_available=own_route,
+                            target_new_trade_route_available=other_route,
+                            ai_trade_auto_accept=bool(
+                                auto_trade and not other["human"] and "propose_trade" in permitted
+                                and own_route is True and other_route is True
+                                and (reverse is not None and not set(reverse).intersection({WAR, TRADE} | EMBARGOES))
+                                and (not require_border or info["shares_region_border"] is True)))
+                # A human may have no reverse snapshot row; explicit offers still require
+                # live bilateral checks. Known trade restrictions rule out an offer.
+                if "propose_trade" in permitted and (
+                        own_route is False or other_route is False or
+                        (reverse is not None and set(reverse).intersection({WAR, TRADE} | EMBARGOES))):
+                    permitted.remove("propose_trade")
+                    info["ai_trade_auto_accept"] = False
+            info["allowed_actions"] = permitted
+            neighbors[target] = info
     return {"turn": data["turn"], "actor": actor, "own": own,
             "known_factions": neighbors, "personality": PERSONALITIES.get(actor,
             "Preserve the faction, pursue sustainable prosperity and avoid needless conflict."),
@@ -129,13 +204,22 @@ def perspective(data, actor, history):
 
 
 def validate(decision, view):
-    if not isinstance(decision, dict) or set(decision) != {"target", "stance", "reason"}:
-        raise ValueError("Expected exactly target, stance, reason")
+    if not isinstance(decision, dict) or set(decision) not in ({"target", "stance", "reason"}, {"action", "target", "stance", "reason"}):
+        raise ValueError("Expected target, stance, reason, and optional action")
     target, stance, reason = decision["target"], decision["stance"], decision["reason"]
-    if target is None and stance == 0 and type(stance) is int:
+    action = decision.get("action", "stance")
+    if not isinstance(action, str) or action not in ACTIONS:
+        raise ValueError("Unknown diplomatic action")
+    if target is None and stance == 0 and type(stance) is int and action == "stance":
         pass
     elif not isinstance(target, str) or target not in view["known_factions"] or type(stance) is not int or stance not in STANCES or stance == 0:
         raise ValueError("Unknown target or disallowed stance")
+    elif action not in view["known_factions"][target]["allowed_actions"]:
+        raise ValueError("Diplomatic action not allowed by observed treaty status or configuration")
+    elif action in {"propose_peace", "propose_trade", "seek_alliance"} and stance < 1:
+        raise ValueError("Cooperative action requires friendly stance")
+    elif action == "declare_war" and stance > -1:
+        raise ValueError("Declaration requires hostile stance")
     if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 500:
         raise ValueError("Invalid reason")
     return decision
@@ -154,14 +238,22 @@ def rules(view):
 
 def llm(view, args):
     instruction = (
-        "You are the strategic adviser of a faction in a fictional turn-based historical game. "
-        "Use only the supplied observations. Reported attitude direction is not confirmed; "
-        "do not treat it as a treaty or assume the faction is at war with a specific target. "
-        "Choose at most one priority for the native diplomacy AI. "
-        "Return exactly one JSON object with target (a known faction key or null), stance "
-        "(integer -2 very unfriendly, -1 unfriendly, 1 friendly, 2 very friendly, or 0 for abstain), "
-        "and reason (short explanation). Null target requires stance 0. "
-        "Do not give operational orders or claim a proposal was executed. Avoid needless hostility.")
+        "You are the independent strategic adviser of a faction in a fictional turn-based historical game. "
+        "Choose one action to improve your faction's survival, long-term power and security. "
+        "Only use the target's allowed_actions. Use observed treaties and at_war; null means unknown. "
+        "Attitude is not a treaty; reported_force_count counts armies/fleets and is not combat strength. "
+        "Evaluate ending costly wars, especially when outnumbered or overstretched, before reinforcing existing friendships. "
+        "A hostile attitude does not preclude a pragmatic peace proposal. Consider neighbors, relative resources, and prior proposals. "
+        "Trade is generally positive-sum: favor new, mutually beneficial trade over a merely friendly stance "
+        "when no more urgent goal exists. Moderate dislike alone is not a reason to refuse trade. "
+        "If ai_trade_auto_accept is true, eligible AI recipients accept by the cooperative economic policy; humans still decide. "
+        "propose_peace and propose_trade are offers, not guaranteed agreements; peace requires explicit or reciprocal consent. "
+        "seek_alliance encourages native diplomacy only, not a guaranteed alliance. "
+        "declare_war is permitted only when explicitly listed for that target; avoid gratuitous wars. "
+        "Return exactly one JSON object: action (stance, propose_peace, propose_trade, seek_alliance, declare_war), "
+        "target (known faction or null), stance (integer -2,-1,1,2; 0 only for abstention), reason (short explanation). "
+        "Cooperative offers require positive stance; declarations require negative stance. "
+        "To abstain use action stance, target null, stance 0. Never claim a proposal was executed.")
     payload = {"model": args.model, "temperature": args.temperature, "messages": [
         {"role": "system", "content": instruction},
         {"role": "user", "content": json.dumps(view, ensure_ascii=True)}]}
@@ -199,13 +291,70 @@ def llm(view, args):
     return json.loads(result["choices"][0]["message"]["content"])
 
 
+def apply_trade_policy(decision, view, require_border=True):
+    """Upgrade a friendly AI-to-AI stance or offer without overriding hostile/peace decisions."""
+    target = decision["target"]
+    action = decision.get("action", "stance")
+    known = view["known_factions"].get(target, {})
+    if (action not in {"stance", "propose_trade"} or decision["stance"] < 1
+        or not known.get("ai_trade_auto_accept")):
+        return decision, action, None
+    if action == "stance":
+        decision = dict(decision, action="propose_trade")
+        source = "trade_policy_upgraded_friendly_stance"
+    else:
+        source = "llm_trade_offer"
+    return decision, "propose_trade_auto_border" if require_border else "propose_trade_auto", source
+
+
+def plan_global_trades(state, records, require_border=True, max_pairs=10):
+    """Deterministic matching across all AI: no API call, no LLM actors required."""
+    if not state.get("global_trade_capable"):
+        return []
+    active = sorted(k for k, f in state["factions"].items()
+                    if not f["human"] and f["regions"] > 0 and state["trade_available"].get(k) is True)
+    excluded_pairs = {frozenset((r["actor"], r["target"])) for r in records if r.get("target")}
+    used = {faction for r in records if r.get("action") == "propose_trade"
+            for faction in (r["actor"], r["target"])}
+    blocked = {WAR, TRADE} | EMBARGOES
+    candidates = []
+    for i, a in enumerate(active):
+        for b in active[i+1:]:
+            if a in used or b in used or frozenset((a,b)) in excluded_pairs:
+                continue
+            left = state["treaties"].get(a, {}).get(b)
+            right = state["treaties"].get(b, {}).get(a)
+            if left is None or right is None or blocked.intersection(left) or blocked.intersection(right):
+                continue
+            bordering = state["neighbors"].get(a, {}).get(b) is True or state["neighbors"].get(b, {}).get(a) is True
+            if require_border and not bordering:
+                continue
+            attitudes = [v for v in (state["attitudes"].get(a, {}).get(b),
+                         state["attitudes"].get(b, {}).get(a)) if v is not None]
+            score = sum(attitudes) / len(attitudes) if attitudes else 0
+            candidates.append((not bordering, -score, a, b))
+    plans = []
+    for _, _, a, b in sorted(candidates):
+        if a in used or b in used:
+            continue
+        used.update((a,b))
+        plans.append({"turn": state["turn"], "token": state["token"],
+                      "actor": a, "target": b, "stance": 1, "action": "propose_trade",
+                      "source": "global_trade_policy",
+                      "execution_policy": "global_trade_border" if require_border else "global_trade",
+                      "reason": "Mutual trade opportunity between peaceful AI factions, with available trade routes."})
+        if len(plans) >= max_pairs:
+            break
+    return plans
+
+
 def previous(path, actor, turn):
     if not path.exists():
         return []
     results = []
     for line in path.read_text(encoding="utf-8").splitlines():
         item = json.loads(line)
-        if item["actor"] == actor and item["turn"] < turn:
+        if item["actor"] == actor and item["turn"] < turn and item.get("source") != "global_trade_policy":
             results.append(item)
     return results[-5:]
 
@@ -232,27 +381,60 @@ def run(args):
         for actor, info in state["factions"].items():
             print(actor, "human" if info["human"] else "AI", "regions=", info["regions"])
         return
-    if not args.actors:
+    global_enabled = getattr(args, "global_trade", True) and state.get("global_trade_capable")
+    global_only = getattr(args, "global_only", False)
+    if global_only and not global_enabled:
+        raise ValueError("Global trade requires the updated live snapshot and enabled policy")
+    if not args.actors and not global_enabled:
         raise ValueError("Select faction keys with --actors (use --list first)")
-    actors = list(dict.fromkeys(args.actors))
+    actors = [] if global_only else list(dict.fromkeys(args.actors or []))
     if len(actors) > 5:
         raise ValueError("MVP supports at most five managed factions")
     memory = runtime / "memory.jsonl"
     records, orders = [], []
     for actor in actors:
-        view = perspective(state, actor, previous(memory, actor, state["turn"]))
-        decision = validate(rules(view) if args.backend == "rules" else llm(view, args), view)
+        view = perspective(state, actor, previous(memory, actor, state["turn"]), args.allow_war_declarations,
+                           getattr(args, "ai_trade_auto_accept", True), getattr(args, "ai_trade_require_border", True))
+        try:
+            decision = validate(rules(view) if args.backend == "rules" else llm(view, args), view)
+        except Exception as error:
+            if not (global_enabled and args.commit and args.backend == "llm"):
+                raise
+            print(f"Skipping failed LLM decision for {actor}: {error}", file=sys.stderr)
+            continue
+        wire_action = decision.get("action", "stance")
+        trade_source = None
+        if args.backend == "llm":
+            decision, wire_action, trade_source = apply_trade_policy(
+                decision, view, getattr(args, "ai_trade_require_border", True))
+            validate(decision, view)
         record = {"turn": state["turn"], "token": state["token"], "actor": actor, **decision}
+        if trade_source:
+            record["trade_policy"] = trade_source
+            record["execution_policy"] = wire_action
+        if decision["target"] is not None and state["version"] == "R2AI2":
+            record["observed_relation"] = view["known_factions"][decision["target"]]
         records.append(record)
         if decision["target"] is not None:
-            orders.append("\t".join((actor, decision["target"], str(decision["stance"]))))
+            fields = [actor, decision["target"], str(decision["stance"])]
+            if state["version"] == "R2AI2":
+                fields.append(wire_action)
+            orders.append("\t".join(fields))
         print(json.dumps(record, ensure_ascii=False))
+    if global_enabled:
+        plans = plan_global_trades(state, records, getattr(args, "ai_trade_require_border", True),
+                                   getattr(args, "global_trade_max_per_turn", 10))
+        for plan in plans:
+            orders.append("\t".join((plan["actor"], plan["target"], "1", plan["execution_policy"])))
+            records.append(plan)
+            print(json.dumps(plan, ensure_ascii=False))
+        print(f"Global trade policy queued/planned {len(plans)} AI pairs (no LLM calls).")
     if args.commit:
         if args.snapshot:
             raise ValueError("Cannot commit orders from an explicitly supplied offline snapshot")
         if not orders:
             print("No actions proposed.")
-        header = f"R2AI1\t{state['turn']}\t{state['token']}"
+        header = f"{state['version']}\t{state['turn']}\t{state['token']}"
         # Reject changed snapshot while remote inference ran.
         if snapshot(runtime / "state.tsv") != state:
             raise ValueError("Game snapshot changed during planning; export again")
@@ -273,6 +455,7 @@ def main():
     parser.add_argument("--snapshot", type=pathlib.Path)
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--commit", action="store_true")
+    parser.add_argument("--global-only", action="store_true", help="Plan global AI trade without any LLM calls")
     args = parser.parse_args()
     validate_config(parser, args)
     try:

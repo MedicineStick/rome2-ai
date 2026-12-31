@@ -51,8 +51,8 @@ def main():
     agent.validate_config(p, args)
     if args.stop:
         return stop_watcher(args.runtime.resolve())
-    if not args.actors:
-        p.error("Set ROME2_ACTORS or pass --actors")
+    if not args.actors and not args.global_trade:
+        p.error("Set ROME2_ACTORS or enable global trade")
     root = args.runtime.resolve()
     root.mkdir(parents=True, exist_ok=True)
     # Prevent duplicate planners writing to the same bridge.
@@ -67,17 +67,24 @@ def main():
     lock.flush()
     seen = None
     latest_turn = None
+    last_exported_turn = None
     attempts = 0
     next_retry = 0.0
     print("Watching", root, "backend:", args.backend,
           "model:", args.model if args.backend == "llm" else "n/a",
-          "reasoning:", args.reasoning_effort, "actors:", ", ".join(args.actors), flush=True)
+          "reasoning:", args.reasoning_effort, "actors:", ", ".join(args.actors or []), flush=True)
     while True:
         try:
             state = agent.snapshot(root / "state.tsv")
             token = state["token"]
             if token != seen:
                 seen = token
+                if last_exported_turn is not None:
+                    if state["turn"] > last_exported_turn + 1:
+                        print(f"Snapshot gap: turns {last_exported_turn + 1}–{state['turn'] - 1} not exported; check Lua lifecycle.log.", flush=True)
+                    elif state["turn"] < last_exported_turn:
+                        print("Snapshot turn moved backward; save reload or campaign switch detected.", flush=True)
+                last_exported_turn = state["turn"]
                 attempts = 0
                 next_retry = 0.0
                 if state["turn"] == latest_turn:
@@ -86,22 +93,28 @@ def main():
                     # A restart must not replay an already queued turn.
                     try:
                         header = (root / "orders.tsv").read_text().splitlines()[0].split("\t")
-                        if header[:2] == ["R2AI1", str(state["turn"])]:
+                        if len(header) >= 2 and header[0] in {"R2AI1", "R2AI2"} and header[1] == str(state["turn"]):
                             latest_turn = state["turn"]
                             print("Current turn already has queued orders; waiting for next turn.", flush=True)
                     except (OSError, IndexError):
                         pass
             if state["turn"] != latest_turn and attempts < args.max_attempts and time.monotonic() >= next_retry:
-                actors = [a for a in args.actors
+                actors = [a for a in (args.actors or [])
                     if a in state["factions"]
                     and not state["factions"][a]["human"]
                     and state["factions"][a]["regions"] > 0]
-                if actors:
+                if actors or (args.global_trade and state.get("global_trade_capable")):
+                    selector = ["--actors", *actors] if actors else ["--global-only"]
                     cmd = [sys.executable, str(agent.ROOT / "agent.py"),
-                        "--runtime", str(root), "--actors", *actors,
+                        "--runtime", str(root), *selector,
                         "--backend", args.backend, "--model", args.model,
                         "--url", args.url, "--reasoning-effort", args.reasoning_effort,
-                        "--api-timeout", str(args.api_timeout), "--temperature", str(args.temperature), "--commit"]
+                        "--api-timeout", str(args.api_timeout), "--temperature", str(args.temperature),
+                        "--allow-war-declarations", str(args.allow_war_declarations).lower(),
+                        "--ai-trade-auto-accept", str(args.ai_trade_auto_accept).lower(),
+                        "--ai-trade-require-border", str(args.ai_trade_require_border).lower(),
+                        "--global-trade", str(args.global_trade).lower(),
+                        "--global-trade-max-per-turn", str(args.global_trade_max_per_turn), "--commit"]
                     attempts += 1
                     print("Planning turn", state["turn"], "attempt", attempts, flush=True)
                     result = subprocess.run(cmd, check=False)
