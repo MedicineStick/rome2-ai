@@ -14,6 +14,7 @@ HEADER = struct.Struct("<4s6I")
 ENTRY = b"lua_scripts\\all_scripted.lua"
 BEGIN = b"\n-- R2AI AUTOLOAD BEGIN\n"
 END = b"\n-- R2AI AUTOLOAD END\n"
+STABLE_MARKER = b"-- R2AI stable campaign dispatcher v1"
 DEFAULT_PACK = Path.home() / "Library/Application Support/Steam/steamapps/workshop/content/214950/3435375001/consulscriptum.pack"
 
 
@@ -105,6 +106,8 @@ def main():
         mode = stat.S_IMODE(path.stat().st_mode)
         if args.action == "status":
             print("Autoload installed." if data != clean else "Autoload not installed.")
+            if data != clean:
+                print("Stable campaign dispatcher:" , "installed" if STABLE_MARKER in data else "upgrade required")
             print("Pack:", path)
             print("Matching backup:", backup if backup.exists() else "none")
         elif args.action == "restore":
@@ -116,8 +119,15 @@ def main():
                 atomic_bytes(path, clean, mode)
                 print("Restored original pack:", path)
         else:
-            agent.setup(args.runtime)
-            hook = (args.runtime / "r2ai_autoload.lua").read_bytes()
+            agent.setup(agent.BRIDGE)
+            # The pack never embeds a campaign data directory or the hook
+            # implementation. Future code updates need only regenerate scripts.
+            quoted = '"' + str(agent.BRIDGE.resolve()).replace("\\", "\\\\").replace('"', '\\"') + '"'
+            hook = STABLE_MARKER + b"\n" + (
+                "do local root = " + quoted + "\n"
+                "   local ok, err = pcall(dofile, root .. '/r2ai_autoload.lua')\n"
+                "   if not ok then pcall(function() consul.console.write('R2AI boot failed: ' .. tostring(err)) end) end\n"
+                "end\n").encode("utf-8")
             result = patch(data, hook)
             if original(result) != clean:
                 raise ValueError("Patch round-trip verification failed")

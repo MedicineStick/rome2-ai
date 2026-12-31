@@ -13,6 +13,9 @@ local factions = model:world():faction_list()
 local turn = model:turn_number()
 local active, region_owner = {}, {}
 local rows = {"C\tglobal_trade\t1"}
+if type(r2ai_campaign_id) == "string" and r2ai_campaign_id:match("^%d+%-%x+%-%d+$") then
+    rows[#rows+1] = "C\tcampaign_id\t" .. r2ai_campaign_id
+end
 local function key_ok(s) return type(s) == "string" and s:match("^[%w_]+$") end
 local function row(...)
     local result = {}

@@ -10,6 +10,7 @@ On a fresh checkout, copy `.env.example` to `.env` and add your own API key.
 Edit `.env` to configure the API endpoint/key, `ROME2_MODEL`,
 `ROME2_REASONING_EFFORT`, `ROME2_ACTORS` (comma-separated faction keys),
 `ROME2_BACKEND`, `ROME2_API_TIMEOUT`, `ROME2_TEMPERATURE`, `ROME2_RUNTIME`,
+`ROME2_CAMPAIGN_MODE`,
 `ROME2_POLL_SECONDS`, `ROME2_RETRY_SECONDS`, and `ROME2_MAX_ATTEMPTS`.
 GPT-6 on the OpenAI endpoint uses reasoning effort instead of temperature.
 CLI flags override environment variables, which override `.env` defaults.
@@ -39,11 +40,13 @@ normal terminal:
     ./run.sh autoload-status
     ./run.sh restart
 
-The installer appends the original R2AI hook to the startup script inside
+The installer appends a small, permanent R2AI dispatcher to the startup script inside
 your locally installed Consul Scriptum Workshop pack, keeping a byte-for-byte
 backup beside it. It supports only the verified dependency-free PFH4 layout,
 refuses unexpected formats, and never distributes the mod pack. The install
-is idempotent. For inspection only, `./run.sh autoload-prepare` writes a
+is idempotent. It loads the generated Lua from the fixed
+`runtime/.bridge/` directory, regardless of campaign data location.
+For inspection only, `./run.sh autoload-prepare` writes a
 verified patched copy under the ignored runtime directory without touching
 the Workshop pack. Set `ROME2_CONSUL_PACK` in .env or pass `--pack` if the
 actual loaded pack is in a different location. Steam may replace a modified
@@ -54,19 +57,55 @@ On campaign startup the hook registers the live bridge on
 `FirstTickAfterWorldCreated`. It deliberately waits for the next human
 `FactionTurnStart` before exporting or applying orders: loading midway through
 a turn or returning from battle does not establish a safe human-turn context.
-The manual fallback, used only during your own turn, is
-`dofile("/absolute/runtime/path/r2ai_live.lua")` in Consul Scriptum.
+If registration succeeded but you want to export immediately during your own
+turn, use `dofile("/absolute/project/runtime/.bridge/r2ai_live.lua")` in
+Consul Scriptum. Do not use this if the campaign identity hook failed.
 
-Check `runtime/lifecycle.log` for startup registration and exports and
+Check `runtime/.bridge/lifecycle.log` for startup registration and exports and
 `runtime/watch.log` (when running the watcher with nohup) for planning and
 snapshot gaps. If the game does not load the hook, restore the pack and use
 the manual fallback. Save-reload behavior still needs a real in-game test.
-The hook does not end turns, edit saves, or change the watcher configuration.
+The hook does not end turns or directly edit save files. It uses the game's
+named-value save/load API to persist an R2AI campaign identifier in normal saves.
 
-Do not change `ROME2_RUNTIME` without regenerating the scripts and reinstalling
-the hook with the game closed. The existing Lua bridge has a 300-second wait
-window. The watcher skips human-controlled or dead factions and does not
-replay an already queued turn.
+### Automatic campaign routing
+
+Set these two values in your project `.env`:
+
+    ROME2_RUNTIME=runtime/campaigns
+    ROME2_CAMPAIGN_MODE=auto
+
+In auto mode, each distinct save lineage gets a subdirectory named
+`<human_faction>_<campaign_id>` below your chosen parent. Each directory
+contains its own snapshot, orders, memory and campaign identity marker.
+Two independent campaigns with the same faction get distinct IDs; a save
+reload or a branch of an already identified save uses the same ID.
+The identifier is generated on first load and stored in the next normal
+in-game save. Old saves created before the hook was installed must be saved
+once with the hook to retain the identity on subsequent reloads.
+
+If you prefer an exact manually named folder instead:
+
+    ROME2_RUNTIME=runtime/epirus
+    ROME2_CAMPAIGN_MODE=manual
+
+Manual mode binds that folder to the first campaign identity it observes and
+refuses to mix another campaign into it. Use a new folder for another campaign.
+Existing legacy records are not moved automatically; only choose an old manual
+folder if it really belongs to the save you are playing.
+
+After the one-time dispatcher upgrade above, changing the parent folder or
+mode requires only `./run.sh restart`; no pack reinstall, no Lua path edits.
+Leave the same watcher running to switch between saves under auto mode.
+The live transport is fixed at `runtime/.bridge/`. The watcher copies each
+snapshot to the appropriate campaign folder, plans there, and relays orders
+only if the game still has the same live snapshot. The existing 300-second
+wait window and per-turn duplicate protection remain.
+
+If upgrading from the old per-folder watcher, stop it while the game is closed
+using `./run.sh stop --legacy --runtime <old-folder>`. Then install the new
+dispatcher once and run the normal watcher. Existing folders are preserved.
+Actual save/load identity persistence still requires in-game verification.
 
 ## Quick offline demo (no game, no model, no API key)
 
@@ -100,7 +139,7 @@ recruitment and military movement.
 ### Diplomatic offers (experimental R2AI2)
 
 Save the campaign before reloading the bridge. Run `./run.sh setup` and restart
-the watcher, then load the generated `runtime/r2ai_live.lua` in Scriptum.
+the watcher. The persistent dispatcher loads `runtime/.bridge/r2ai_live.lua`.
 The next new turn exports R2AI2; R2AI1 remains supported for stance-only planning.
 With R2AI2, the AI can make an offer against an observed eligible target.
 Test with a synthetic state, without affecting the campaign:
@@ -235,10 +274,10 @@ snapshots. Each dry run is a fresh inference, so a subsequent commit may differ.
 
 ## Memory, safety and limitations
 
-- runtime/memory.jsonl saves queued **proposals**, not observed outcomes.
-  Use separate runtime directories for independent campaigns to avoid memory
-  mixing. For a user-defined directory, use --runtime consistently on setup
-  and every command.
+- Each campaign's `memory.jsonl` saves queued **proposals**, not observed outcomes.
+  Auto mode isolates independent campaigns by save identity. A save branch
+  shares the original campaign identity; use a separate manual runtime if
+  you want to maintain independent memory for alternate branches.
 - Manual export/apply remains available. The live Lua integration can export
   and apply automatically while the watcher is running; confirm its callback
   is loaded in Scriptum before relying on it.

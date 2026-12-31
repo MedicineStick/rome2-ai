@@ -25,6 +25,8 @@ PERSONALITIES = {
     "rom_seleucid": "Preserve imperial cohesion and reduce threats on multiple fronts.",
 }
 ROOT = pathlib.Path(__file__).resolve().parent
+BRIDGE = ROOT / "runtime" / ".bridge"
+CAMPAIGN_ID = re.compile(r"^[0-9]+-[a-f0-9]+-[0-9]+$")
 
 
 def load_env():
@@ -34,7 +36,7 @@ def load_env():
         return
     allowed = {"OPENAI_API_KEY", "OPENAI_BASE_URL", "ROME2_MODEL", "ROME2_API_KEY",
                "ROME2_ACTORS", "ROME2_BACKEND", "ROME2_REASONING_EFFORT",
-               "ROME2_RUNTIME", "ROME2_CONSUL_PACK", "ROME2_API_TIMEOUT", "ROME2_TEMPERATURE",
+               "ROME2_RUNTIME", "ROME2_CAMPAIGN_MODE", "ROME2_CONSUL_PACK", "ROME2_API_TIMEOUT", "ROME2_TEMPERATURE",
                "ROME2_POLL_SECONDS", "ROME2_RETRY_SECONDS", "ROME2_MAX_ATTEMPTS",
                "ROME2_ALLOW_WAR_DECLARATIONS", "ROME2_AI_TRADE_AUTO_ACCEPT",
                "ROME2_AI_TRADE_REQUIRE_BORDER", "ROME2_GLOBAL_TRADE", "ROME2_GLOBAL_TRADE_MAX_PER_TURN"}
@@ -75,6 +77,7 @@ def add_config_arguments(parser):
     """Shared settings: explicit CLI > environment > project .env > defaults."""
     parser.add_argument("--runtime", type=pathlib.Path,
                         default=ROOT / os.environ.get("ROME2_RUNTIME", "runtime"))
+    parser.add_argument("--campaign-mode", choices=["auto", "manual"], default=os.environ.get("ROME2_CAMPAIGN_MODE", "auto"))
     parser.add_argument("--actors", nargs="+", default=re.split(r"[,\s]+", os.environ.get("ROME2_ACTORS", "").strip()) if os.environ.get("ROME2_ACTORS", "").strip() else None)
     parser.add_argument("--backend", choices=["rules", "llm"], default=os.environ.get("ROME2_BACKEND", "rules"))
     parser.add_argument("--model", default=os.environ.get("ROME2_MODEL", "qwen3:8b"))
@@ -90,7 +93,7 @@ def add_config_arguments(parser):
 
 
 def validate_config(parser, args):
-    for key in ("backend", "reasoning_effort"):
+    for key in ("backend", "reasoning_effort", "campaign_mode"):
         action = next(a for a in parser._actions if a.dest == key)
         if getattr(args, key) not in action.choices:
             parser.error(f"invalid {key}: {getattr(args, key)}")
@@ -106,7 +109,11 @@ def validate_config(parser, args):
 
 
 def snapshot(path):
-    rows = path.read_text(encoding="utf-8").splitlines()
+    return parse_snapshot(path.read_text(encoding="utf-8"))
+
+
+def parse_snapshot(raw):
+    rows = raw.splitlines()
     if not rows:
         raise ValueError("Empty snapshot")
     version, turn, token = rows[0].split("\t")
@@ -135,6 +142,10 @@ def snapshot(path):
                 or target in data["treaties"].get(actor, {})):
                 raise ValueError("Invalid or duplicate treaty row")
             data["treaties"].setdefault(actor, {})[target] = sorted(set(treaties))
+        elif version == "R2AI2" and len(parts) == 3 and parts[:2] == ["C", "campaign_id"]:
+            if not CAMPAIGN_ID.fullmatch(parts[2]) or "campaign_id" in data:
+                raise ValueError("Invalid or duplicate campaign identifier")
+            data["campaign_id"] = parts[2]
         elif version == "R2AI2" and parts == ["C", "global_trade", "1"]:
             data["global_trade_capable"] = True
         elif version == "R2AI2" and parts[0] == "G" and len(parts) == 3:
@@ -365,6 +376,37 @@ def atomic(path, content):
     os.replace(tmp, path)
 
 
+def campaign_path(base, state, mode="auto"):
+    """Resolve a save identity to an isolated folder (never use raw paths from Lua)."""
+    identity = state.get("campaign_id")
+    if not identity or not CAMPAIGN_ID.fullmatch(identity):
+        raise ValueError("Waiting for campaign-aware Lua bridge; install updated autoload")
+    base = base.resolve()
+    if base == BRIDGE.resolve() or BRIDGE.resolve() in base.parents:
+        raise ValueError("The permanent bridge directory cannot be a campaign data folder")
+    humans = sorted(k for k, f in state["factions"].items() if f["human"])
+    if len(humans) != 1:
+        raise ValueError("Campaign routing requires exactly one human faction")
+    if mode == "auto":
+        return base / (humans[0] + "_" + identity)
+    if mode != "manual":
+        raise ValueError("Unknown campaign routing mode")
+    return base
+
+
+def bind_campaign(root, state):
+    """Fail closed if a manually chosen folder belongs to a different campaign."""
+    root.mkdir(parents=True, exist_ok=True)
+    marker = root / "campaign.id"
+    identity = state["campaign_id"]
+    if marker.exists():
+        if marker.read_text().strip() != identity:
+            raise ValueError("Runtime belongs to another campaign; use auto mode or a new folder")
+    else:
+        # A manual folder with legacy records can be explicitly adopted.
+        atomic(marker, identity + "\n")
+
+
 def setup(runtime):
     runtime.mkdir(parents=True, exist_ok=True)
     # Lua quoted-string encoding. Paths may contain spaces.
@@ -376,7 +418,7 @@ def setup(runtime):
 
 def run(args):
     runtime = args.runtime.resolve()
-    state = snapshot(args.snapshot or runtime / "state.tsv")
+    state = getattr(args, "state_override", None) or snapshot(args.snapshot or runtime / "state.tsv")
     if args.list:
         for actor, info in state["factions"].items():
             print(actor, "human" if info["human"] else "AI", "regions=", info["regions"])
@@ -436,6 +478,9 @@ def run(args):
             print("No actions proposed.")
         header = f"{state['version']}\t{state['turn']}\t{state['token']}"
         # Reject changed snapshot while remote inference ran.
+        source = getattr(args, "live_source", None)
+        if source is not None and snapshot(source) != state:
+            raise ValueError("Live campaign snapshot changed during planning")
         if snapshot(runtime / "state.tsv") != state:
             raise ValueError("Game snapshot changed during planning; export again")
         atomic(runtime / "orders.tsv", "\n".join([header] + orders) + "\n")
@@ -452,6 +497,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     add_config_arguments(parser)
     parser.add_argument("--setup", action="store_true")
+    parser.add_argument("--active", action="store_true", help="Inspect the current campaign via the stable bridge")
+    parser.add_argument("--live-source", type=pathlib.Path, help=argparse.SUPPRESS)
     parser.add_argument("--snapshot", type=pathlib.Path)
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--commit", action="store_true")
@@ -461,7 +508,18 @@ def main():
     try:
         if args.setup:
             setup(args.runtime)
+            if args.runtime.resolve() != BRIDGE:
+                setup(BRIDGE)
         else:
+            if args.active and not args.snapshot:
+                if args.commit:
+                    raise ValueError("Active campaign commands are dry runs; use the watcher to commit")
+                raw = (BRIDGE / "state.tsv").read_text(encoding="utf-8")
+                state = parse_snapshot(raw)
+                args.runtime = campaign_path(args.runtime, state, args.campaign_mode)
+                # Use immutable live snapshot for the dry run without writing campaign data.
+                args.snapshot = BRIDGE / "state.tsv"
+                args.state_override = state
             run(args)
     except Exception as error:
         print("Stopped:", error, file=sys.stderr)

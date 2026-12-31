@@ -53,7 +53,7 @@ class AutoloadTests(unittest.TestCase):
             pack.write_bytes(self.data)
             runtime = root / "runtime"
             for action in ("prepare", "install", "install", "restore"):
-                with mock_patch("sys.argv", ["autoload.py", action, "--pack", str(pack),
+                with mock_patch.object(autoload.agent, "BRIDGE", root / "bridge"), mock_patch("sys.argv", ["autoload.py", action, "--pack", str(pack),
                                              "--runtime", str(runtime)]):
                     autoload.main()
                 if action == "prepare":
@@ -61,6 +61,8 @@ class AutoloadTests(unittest.TestCase):
                     self.assertEqual(autoload.original((runtime / "consulscriptum-r2ai.pack").read_bytes()), self.data)
                 elif action == "install":
                     self.assertNotEqual(pack.read_bytes(), self.data)
+                    self.assertIn(autoload.STABLE_MARKER, pack.read_bytes())
+                    self.assertNotIn(str(runtime).encode(), pack.read_bytes())
                     self.assertEqual(autoload.backup_path(pack, self.data).read_bytes(), self.data)
                 else:
                     self.assertEqual(pack.read_bytes(), self.data)

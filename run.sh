@@ -6,8 +6,8 @@ case "${1:-watch}" in
   watch) [ "$#" -eq 0 ] || shift; exec python3 -u watch.py "$@" ;;
   restart) shift; python3 watch.py --stop "$@"; exec python3 -u watch.py "$@" ;;
   stop) shift; exec python3 watch.py --stop "$@" ;;
-  test) shift; exec python3 agent.py "$@" ;;
-  list) shift; exec python3 agent.py --list "$@" ;;
+  test) shift; exec python3 agent.py --active "$@" ;;
+  list) shift; exec python3 agent.py --active --list "$@" ;;
   setup) shift; exec python3 agent.py --setup "$@" ;;
   autoload-prepare|autoload-install|autoload-status|autoload-restore)
     action="${1#autoload-}"; shift; exec python3 autoload.py "$action" "$@" ;;
