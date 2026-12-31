@@ -1,0 +1,11 @@
+R2AI1	15	1234567890-1
+F	rom_seleucid	1	12	5	9000	3	2	1
+F	rom_ptolemaics	0	10	4	12000	7	1	0
+F	rom_parthia	0	5	3	5500	-1	2	0
+F	rom_rome	0	14	6	16000	4	1	2
+A	rom_ptolemaics	rom_seleucid	-15
+A	rom_ptolemaics	rom_parthia	22
+A	rom_parthia	rom_seleucid	-22
+A	rom_parthia	rom_ptolemaics	18
+A	rom_rome	rom_ptolemaics	5
+A	rom_rome	rom_seleucid	-5
