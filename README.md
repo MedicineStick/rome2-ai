@@ -143,6 +143,36 @@ exact military strength, and keeps rival treasuries and food private. An
 attitude is not a treaty. The native AI retains control of battles,
 recruitment and military movement.
 
+### Strategic context and faction-specific preferences
+
+The planner receives the full observed world diplomatic graph (directional
+attitudes and treaty labels), private resources only for its own faction,
+public territorial/force counts, and any observed alliance/client-state links
+on either side of a potential target. This is deliberately broad strategic
+intelligence, rather than limited to the actor's immediate diplomatic contacts.
+Potential obligations are not treated as guaranteed engine behavior.
+
+The updated Lua bridge exports region ownership and region adjacency using
+the actual loaded campaign map. Old snapshots remain compatible; geography
+is unknown until the updated Lua bridge runs. Region names and available trade
+routes do not prove a region has a port.
+
+Each planned turn archives the snapshot in the campaign's `history/`
+folder. The model receives recent observed treaty changes and territory
+transfers, not invented causes or private intentions of other factions.
+It also receives its own previous proposals. Set `ROME2_CONTEXT_HISTORY_TURNS`
+to control the recent history window (default 12). Historical full snapshots
+are not recoverable from old proposal records; archived observations after
+a save rollback may describe an earlier branch, and are not guarantees of
+the present game state.
+
+Optional `ROME2_STRATEGY_ROM_BAKTRIA` (or `ROME2_STRATEGY_<UPPERCASE_FACTION_KEY>`)
+in .env supplies a flexible faction-specific preference. Bactria's default
+prioritizes a viable corridor toward the Sea of Azov and Black Sea for trade.
+It must weigh geography, risk and alternative opportunities, not blindly
+declare war to reach a static objective. Larger graphs and history windows
+increase API input usage.
+
 ### Opportunistic expansion strategy
 
 The LLM reevaluates current opportunities each turn rather than following

@@ -24,6 +24,7 @@ PERSONALITIES = {
     "rom_rome": "Seek decisive opportunities for sustainable territorial growth and consolidate gains.",
     "rom_carthage": "Balance commercial power with expansion and containment of emerging rivals.",
     "rom_seleucid": "Turn concentrated strength into expansion when existing fronts are manageable.",
+    "rom_baktria": "Seek sustainable westward expansion toward the Sea of Azov and Black Sea to diversify trade access, when the actual geography and balance of power permit. Prefer a connected corridor, secure borders and viable trading partners over isolated conquest. Do not assume port ownership guarantees trade access or open reckless fronts.",
     "rom_macedon": "Exploit favorable regional balances of power and consolidate newly acquired territory.",
 }
 ROOT = pathlib.Path(__file__).resolve().parent
@@ -40,7 +41,7 @@ def load_env():
                "ROME2_ACTORS", "ROME2_BACKEND", "ROME2_REASONING_EFFORT",
                "ROME2_RUNTIME", "ROME2_CAMPAIGN_MODE", "ROME2_CONSUL_PACK", "ROME2_API_TIMEOUT", "ROME2_TEMPERATURE",
                "ROME2_POLL_SECONDS", "ROME2_RETRY_SECONDS", "ROME2_MAX_ATTEMPTS", "ROME2_ORDER_WAIT_SECONDS",
-               "ROME2_ALLOW_WAR_DECLARATIONS", "ROME2_AI_TRADE_AUTO_ACCEPT",
+               "ROME2_CONTEXT_HISTORY_TURNS", "ROME2_ALLOW_WAR_DECLARATIONS", "ROME2_AI_TRADE_AUTO_ACCEPT",
                "ROME2_AI_TRADE_REQUIRE_BORDER", "ROME2_GLOBAL_TRADE", "ROME2_GLOBAL_TRADE_MAX_PER_TURN"}
     for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
@@ -48,7 +49,7 @@ def load_env():
             continue
         key, value = line.split("=", 1)
         key, value = key.strip(), value.strip()
-        if key in allowed and value:
+        if (key in allowed or re.fullmatch(r"ROME2_STRATEGY_ROM_[A-Z0-9_]+", key)) and value:
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
                 value = value[1:-1]
             os.environ.setdefault(key, value)
@@ -119,7 +120,7 @@ def parse_snapshot(raw):
     version, turn, token = rows[0].split("\t")
     if version not in {"R2AI1", "R2AI2"} or not TOKEN.fullmatch(token) or int(turn) < 1:
         raise ValueError("Invalid snapshot header")
-    data = {"version": version, "turn": int(turn), "token": token, "factions": {}, "attitudes": {}, "treaties": {}, "neighbors": {}, "trade_available": {}, "global_trade_capable": False}
+    data = {"version": version, "turn": int(turn), "token": token, "factions": {}, "attitudes": {}, "treaties": {}, "neighbors": {}, "regions": {}, "trade_available": {}, "global_trade_capable": False}
     for row in rows[1:]:
         parts = row.split("\t")
         if parts[0] == "F" and len(parts) == 9:
@@ -142,6 +143,13 @@ def parse_snapshot(raw):
                 or target in data["treaties"].get(actor, {})):
                 raise ValueError("Invalid or duplicate treaty row")
             data["treaties"].setdefault(actor, {})[target] = sorted(set(treaties))
+        elif version == "R2AI2" and parts[0] == "R" and len(parts) == 4:
+            _, region, owner, raw_neighbors = parts
+            adjacent = None if raw_neighbors == "?" else (raw_neighbors.split(",") if raw_neighbors else [])
+            if (not KEY.fullmatch(region) or not KEY.fullmatch(owner) or region in data["regions"]
+                    or (adjacent is not None and any(not KEY.fullmatch(k) for k in adjacent))):
+                raise ValueError("Invalid region row")
+            data["regions"][region] = {"owner": owner, "adjacent": None if adjacent is None else sorted(set(adjacent))}
         elif version == "R2AI2" and len(parts) == 3 and parts[:2] == ["C", "campaign_id"]:
             if not CAMPAIGN_ID.fullmatch(parts[2]) or "campaign_id" in data:
                 raise ValueError("Invalid or duplicate campaign identifier")
@@ -187,6 +195,97 @@ def observed_strategic_wars(data):
                 opponents[target].add(actor)
     return {key: sorted(enemies) if key in evidence or data["factions"][key]["wars"] == 0 else None
             for key, enemies in opponents.items()}
+
+
+def strategic_context(data):
+    """Full observed diplomatic graph and public territorial/force information.
+
+    Keep directional treaty labels intact: a client-state label can be ambiguous
+    and does not by itself prove a particular automatic-war obligation.
+    """
+    factions = data["factions"]
+    regions = data.get("regions", {})
+    wars = observed_strategic_wars(data)
+    geography = {}
+    for key, f in sorted(factions.items()):
+        names = sorted(r for r, detail in regions.items() if detail["owner"] == key)
+        geography[key] = {"regions": f["regions"],
+                          "region_keys": names if regions else None,
+                          "reported_force_count": f["forces"],
+                          "strategic_wars": None if wars.get(key) is None else len(wars[key]),
+                          "allies_reported": f["allies"],
+                          "trade_route_available": data["trade_available"].get(key),
+                          "observed_bordering_factions": sorted(t for t, adjacent in data["neighbors"].get(key, {}).items() if adjacent)}
+    relations = []
+    dependencies = {key: [] for key in factions}
+    for a in sorted(set(data["attitudes"]) | set(data["treaties"])):
+        if a not in factions:
+            continue
+        attitudes = data["attitudes"].get(a, {})
+        treaties = data["treaties"].get(a, {})
+        for b in sorted(set(attitudes) | set(treaties)):
+            if b not in factions or a == b:
+                continue
+            flags = treaties.get(b)
+            relations.append([a, b, attitudes.get(b), flags])
+            if flags:
+                links = [flag for flag in flags if flag in ALLIANCES or any(term in flag for term in ("vassal", "client_state", "protectorate", "satrap"))]
+                if links:
+                    link = [a, b, links]
+                    dependencies[a].append(link)
+                    dependencies[b].append(link)
+    return {"factions": geography, "region_graph": regions or None,
+            "relation_columns": ["observer", "target", "attitude", "treaties"],
+            "relations": relations, "potential_war_dependencies": {k: v for k, v in dependencies.items() if v}}
+
+
+def observed_changes(old, new):
+    """Compare only observed states; never invent who initiated an event."""
+    def known_pairs(state):
+        result = {}
+        for a, targets in state["treaties"].items():
+            for b, names in targets.items():
+                if a in state["factions"] and b in state["factions"]:
+                    result.setdefault(tuple(sorted((a, b))), set()).update(names)
+        return result
+    a, b = known_pairs(old), known_pairs(new)
+    diplomacy = []
+    for pair in sorted(a.keys() & b.keys()):
+        added, removed = sorted(b[pair] - a[pair]), sorted(a[pair] - b[pair])
+        if added or removed:
+            diplomacy.append({"pair": list(pair), "added_treaty_labels": added, "removed_treaty_labels": removed})
+    territory = []
+    for key in sorted(old.get("regions", {}).keys() & new.get("regions", {}).keys()):
+        before, after = old["regions"][key]["owner"], new["regions"][key]["owner"]
+        if before != after:
+            territory.append([key, before, after])
+    counts = []
+    for key in sorted(set(old["factions"]) | set(new["factions"])):
+        before = old["factions"].get(key, {}).get("regions", 0)
+        after = new["factions"].get(key, {}).get("regions", 0)
+        if before != after:
+            counts.append([key, before, after])
+    return {"from_turn": old["turn"], "to_turn": new["turn"],
+            "treaty_changes_observed": diplomacy, "region_transfers_observed": territory,
+            "region_count_changes": counts}
+
+
+def recent_observations(runtime, state, limit):
+    previous_states = []
+    for path in sorted((runtime / "history").glob("turn-*.tsv"), reverse=True):
+        try:
+            turn = int(path.stem.split("-")[1])
+        except (ValueError, IndexError):
+            continue
+        if turn >= state["turn"]:
+            continue
+        old = snapshot(path)
+        if old.get("campaign_id") == state.get("campaign_id"):
+            previous_states.append(old)
+        if len(previous_states) >= limit:
+            break
+    ordered = list(reversed(previous_states)) + [state]
+    return [observed_changes(old, new) for old, new in zip(ordered, ordered[1:])]
 
 
 def perspective(data, actor, history, allow_war=False, auto_trade=False, require_border=True):
@@ -243,9 +342,9 @@ def perspective(data, actor, history, allow_war=False, auto_trade=False, require
             info["allowed_actions"] = permitted
             neighbors[target] = info
     return {"turn": data["turn"], "actor": actor, "own": own,
-            "known_factions": neighbors, "personality": PERSONALITIES.get(actor,
-            "Build long-term power through opportunistic expansion, prudent diplomacy and consolidation."),
-            "previous_proposals_not_confirmed_outcomes": history[-5:]}
+            "known_factions": neighbors, "personality": os.environ.get("ROME2_STRATEGY_" + actor.upper(), PERSONALITIES.get(actor,
+            "Build long-term power through opportunistic expansion, prudent diplomacy and consolidation.")),
+            "previous_proposals_not_confirmed_outcomes": history}
 
 
 def validate(decision, view):
@@ -299,6 +398,13 @@ def llm(view, args):
         "are not geopolitical fronts and must not be counted as such. These counts are lower bounds "
         "from observed treaties, not exhaustive engine counts; null means no reliable count. "
         "Use the current counts rather than older counts mentioned in previous proposals. "
+        "Review world_context.relations and potential_war_dependencies before considering any declaration. "
+        "A small target may have powerful allies or a client-state/overlord relationship; estimate the combined "
+        "risk of cascading wars, including links visible only in the opposite direction. Treaty labels are "
+        "directional observations, not certainty about who must join; missing data is unknown. "
+        "Use world_context.region_graph and actual ownership to reason about connected expansion and trade corridors; "
+        "do not assume port access or invent geographic links. Recent observed changes are facts between snapshots, "
+        "not proof of who initiated them. Historical proposals are intentions, not outcomes. "
         "Do not assume zero proves total peace if observations are incomplete. Counts are incomplete "
         "proxies; do not assume military superiority "
         "or invent specific geography, army positions, alliance partners or access routes. "
@@ -417,7 +523,7 @@ def plan_global_trades(state, records, require_border=True, max_pairs=10):
     return plans
 
 
-def previous(path, actor, turn):
+def previous(path, actor, turn, limit=12):
     if not path.exists():
         return []
     results = []
@@ -425,7 +531,7 @@ def previous(path, actor, turn):
         item = json.loads(line)
         if item["actor"] == actor and item["turn"] < turn and item.get("source") != "global_trade_policy":
             results.append(item)
-    return results[-5:]
+    return results[-limit:]
 
 
 def atomic(path, content):
@@ -494,9 +600,17 @@ def run(args):
     actors = [] if global_only else list(dict.fromkeys(args.actors or []))
     memory = runtime / "memory.jsonl"
     records, orders = [], []
+    history_limit = int(os.environ.get("ROME2_CONTEXT_HISTORY_TURNS", "12"))
+    if history_limit < 1:
+        raise ValueError("ROME2_CONTEXT_HISTORY_TURNS must be positive")
+    context = strategic_context(state) if args.backend == "llm" and actors else None
+    changes = recent_observations(runtime, state, history_limit) if context is not None else []
     for actor in actors:
-        view = perspective(state, actor, previous(memory, actor, state["turn"]), args.allow_war_declarations,
+        view = perspective(state, actor, previous(memory, actor, state["turn"], history_limit), args.allow_war_declarations,
                            getattr(args, "ai_trade_auto_accept", True), getattr(args, "ai_trade_require_border", True))
+        if context is not None:
+            view["world_context"] = context
+            view["recent_observed_changes"] = changes
         try:
             decision = validate(rules(view) if args.backend == "rules" else llm(view, args), view)
         except Exception as error:
@@ -543,6 +657,9 @@ def run(args):
             raise ValueError("Live campaign snapshot changed during planning")
         if snapshot(runtime / "state.tsv") != state:
             raise ValueError("Game snapshot changed during planning; export again")
+        archive = runtime / "history"
+        archive.mkdir(exist_ok=True)
+        atomic(archive / f"turn-{state['turn']:09d}.tsv", (runtime / "state.tsv").read_text(encoding="utf-8"))
         atomic(runtime / "orders.tsv", "\n".join([header] + orders) + "\n")
         with memory.open("a", encoding="utf-8") as file:
             for record in records:

@@ -38,6 +38,28 @@ for i=0,factions:num_items()-1 do
         end
     end
 end
+-- Territory keys and adjacency are observations of the actual loaded map.
+-- No coastal/port claim is inferred from region names.
+for key,f in pairs(active) do
+    local regions = f:region_list()
+    for j=0,regions:num_items()-1 do
+        local region = regions:item_at(j)
+        local name = region:name()
+        if key_ok(name) then
+            local ok, adjacent = pcall(function()
+                local names = {}
+                local list = region:adjacent_region_list()
+                for k=0,list:num_items()-1 do
+                    local neighbor = list:item_at(k):name()
+                    if key_ok(neighbor) then names[#names+1] = neighbor end
+                end
+                table.sort(names)
+                return table.concat(names, ",")
+            end)
+            rows[#rows+1] = row("R", name, key, ok and adjacent or "?")
+        end
+    end
+end
 for key,f in pairs(active) do
     local route_ok, available = pcall(function() return f:unused_international_trade_route() end)
     if route_ok and type(available) == "boolean" then

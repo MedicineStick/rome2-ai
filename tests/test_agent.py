@@ -346,6 +346,53 @@ class Tests(unittest.TestCase):
                 agent.setup(path)
                 self.assertIn("local order_wait_seconds = 120", (path / "r2ai_live.lua").read_text())
 
+    def test_world_context_dependency_and_territory_graph(self):
+        raw = (ROOT / "examples/state_v2.tsv").read_text()
+        raw += ("R\tregion_rome\trom_rome\tregion_egypt\n"
+                "R\tregion_egypt\trom_ptolemaics\tregion_rome\n"
+                "R\tregion_baktria\trom_parthia\t?\n"
+                "T\trom_seleucid\trom_parthia\tcurrent_treaty_vassal_of_player\n")
+        state = agent.parse_snapshot(raw)
+        context = agent.strategic_context(state)
+        self.assertEqual(context["region_graph"]["region_rome"]["adjacent"], ["region_egypt"])
+        self.assertIsNone(context["region_graph"]["region_baktria"]["adjacent"])
+        self.assertEqual(context["factions"]["rom_rome"]["region_keys"], ["region_rome"])
+        self.assertNotIn("treasury", context["factions"]["rom_ptolemaics"])
+        self.assertIn(["rom_seleucid", "rom_parthia", ["current_treaty_vassal_of_player"]],
+                      context["potential_war_dependencies"]["rom_parthia"])
+        self.assertIn(["rom_seleucid", "rom_parthia", None, ["current_treaty_vassal_of_player"]],
+                      context["relations"])
+        self.assertIsNone(agent.strategic_context(self.state)["region_graph"])
+        with self.assertRaises(ValueError):
+            agent.parse_snapshot(raw + "R\tregion_rome\trom_rome\t?\n")
+
+    def test_observed_changes_and_history(self):
+        raw = (ROOT / "examples/state_v2.tsv").read_text()
+        before = raw + "R\tregion_rome\trom_rome\tregion_egypt\n"
+        after = before.replace("R2AI2\t15\t", "R2AI2\t16\t", 1).replace(
+            "T\trom_rome\trom_ptolemaics\t\n",
+            "T\trom_rome\trom_ptolemaics\tcurrent_treaty_at_war\n").replace(
+            "R\tregion_rome\trom_rome", "R\tregion_rome\trom_ptolemaics")
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d)
+            (p / "history").mkdir()
+            (p / "history/turn-000000015.tsv").write_text(before)
+            new = agent.parse_snapshot(after)
+            changes = agent.recent_observations(p, new, 12)
+            self.assertEqual(len(changes), 1)
+            self.assertIn(["region_rome", "rom_rome", "rom_ptolemaics"],
+                          changes[0]["region_transfers_observed"])
+            self.assertTrue(any(c["pair"] == ["rom_ptolemaics", "rom_rome"]
+                                and agent.WAR in c["added_treaty_labels"]
+                                for c in changes[0]["treaty_changes_observed"]))
+            self.assertEqual(changes[0]["from_turn"], 15)
+
+    def test_custom_strategy_and_prompt_context(self):
+        with patch.dict(os.environ, {"ROME2_STRATEGY_ROM_PTOLEMAICS": "Prioritize trade corridors"}):
+            view = agent.perspective(self.state, "rom_ptolemaics", [])
+            self.assertEqual(view["personality"], "Prioritize trade corridors")
+        self.assertIn("Black Sea", agent.PERSONALITIES["rom_baktria"])
+
     def test_live_receipt_contract(self):
         script = (ROOT / "lua/r2ai_apply_verified.lua").read_text()
         self.assertIn('receipt("started"', script)
