@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Rome II diplomacy sidecar. Python 3.9+, no third-party dependencies."""
 import argparse
+import concurrent.futures
 import json
 import os
 import pathlib
 import re
 import sys
+import time
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -24,7 +26,7 @@ PERSONALITIES = {
     "rom_rome": "Seek decisive opportunities for sustainable territorial growth and consolidate gains.",
     "rom_carthage": "Balance commercial power with expansion and containment of emerging rivals.",
     "rom_seleucid": "Turn concentrated strength into expansion when existing fronts are manageable.",
-    "rom_baktria": "Seek sustainable westward expansion toward the Sea of Azov and Black Sea to diversify trade access, when the actual geography and balance of power permit. Prefer a connected corridor, secure borders and viable trading partners over isolated conquest. Do not assume port ownership guarantees trade access or open reckless fronts.",
+    "rom_baktria": "Prioritize sustainable maritime access to the Black Sea or Sea of Azov by securing a connected, functioning port settlement that could enable trade with distant maritime factions. The Caucasian corridor is a means, not the objective: bordering a coast, owning an inland settlement in a coastal region, and trading with adjacent factions do not establish maritime access. Evaluate port candidates around the Bosporus and Colchis and alternative viable routes using actual ownership and observed geography. The map currently lacks verified port/building and bilateral trade-route data; distinguish plausible candidates from confirmed functioning ports, never assume port ownership guarantees a route, and do not claim the objective achieved without evidence. Preserve valuable treaties and strategic credibility; seek peaceful economic access, consolidation, or other reachable opportunities before breaking commitments. Pursue territorial acquisition only when the strategic benefit justifies the diplomatic, military, and economic costs. Adapt to changing circumstances; never force a predetermined war.",
     "rom_macedon": "Exploit favorable regional balances of power and consolidate newly acquired territory.",
 }
 ROOT = pathlib.Path(__file__).resolve().parent
@@ -41,7 +43,7 @@ def load_env():
                "ROME2_ACTORS", "ROME2_BACKEND", "ROME2_REASONING_EFFORT",
                "ROME2_RUNTIME", "ROME2_CAMPAIGN_MODE", "ROME2_CONSUL_PACK", "ROME2_API_TIMEOUT", "ROME2_TEMPERATURE",
                "ROME2_POLL_SECONDS", "ROME2_RETRY_SECONDS", "ROME2_MAX_ATTEMPTS", "ROME2_ORDER_WAIT_SECONDS",
-               "ROME2_CONTEXT_HISTORY_TURNS", "ROME2_ALLOW_WAR_DECLARATIONS", "ROME2_AI_TRADE_AUTO_ACCEPT",
+               "ROME2_CONTEXT_HISTORY_TURNS", "ROME2_LLM_WORKERS", "ROME2_LOG_FORMAT", "ROME2_ALLOW_WAR_DECLARATIONS", "ROME2_AI_TRADE_AUTO_ACCEPT",
                "ROME2_AI_TRADE_REQUIRE_BORDER", "ROME2_GLOBAL_TRADE", "ROME2_GLOBAL_TRADE_MAX_PER_TURN"}
     for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
@@ -86,6 +88,10 @@ def add_config_arguments(parser):
     parser.add_argument("--model", default=os.environ.get("ROME2_MODEL", "qwen3:8b"))
     parser.add_argument("--url", default=os.environ.get("OPENAI_BASE_URL", "http://localhost:11434/v1"))
     parser.add_argument("--reasoning-effort", choices=["none", "low", "medium", "high", "xhigh", "max"], default=os.environ.get("ROME2_REASONING_EFFORT", "low"))
+    parser.add_argument("--llm-workers", type=positive_int, default=os.environ.get("ROME2_LLM_WORKERS", "6"),
+                        help="Maximum simultaneous faction LLM calls (1 = sequential)")
+    parser.add_argument("--log-format", choices=["human", "json"], default=os.environ.get("ROME2_LOG_FORMAT", "human"),
+                        help="Readable console chronicle or legacy JSON decision lines")
     parser.add_argument("--api-timeout", type=positive_float, default=os.environ.get("ROME2_API_TIMEOUT", "60"))
     parser.add_argument("--temperature", type=float, default=os.environ.get("ROME2_TEMPERATURE", "0.2"))
     parser.add_argument("--allow-war-declarations", type=bool_setting, default=os.environ.get("ROME2_ALLOW_WAR_DECLARATIONS", "false"))
@@ -96,7 +102,7 @@ def add_config_arguments(parser):
 
 
 def validate_config(parser, args):
-    for key in ("backend", "reasoning_effort", "campaign_mode"):
+    for key in ("backend", "reasoning_effort", "campaign_mode", "log_format"):
         action = next(a for a in parser._actions if a.dest == key)
         if getattr(args, key) not in action.choices:
             parser.error(f"invalid {key}: {getattr(args, key)}")
@@ -235,6 +241,9 @@ def strategic_context(data):
                     dependencies[a].append(link)
                     dependencies[b].append(link)
     return {"factions": geography, "region_graph": regions or None,
+            "map_coverage": {"expected_owned_regions": sum(f["regions"] for f in factions.values()),
+                             "exported_owned_regions": len(regions),
+                             "regions_with_known_adjacency": sum(r["adjacent"] is not None for r in regions.values())},
             "relation_columns": ["observer", "target", "attitude", "treaties"],
             "relations": relations, "potential_war_dependencies": {k: v for k, v in dependencies.items() if v}}
 
@@ -384,10 +393,12 @@ def llm(view, args):
     instruction = (
         "You are the independent strategic adviser of a faction in a fictional turn-based historical game. "
         "Choose the single diplomatic action that best improves your faction's long-term relative power, "
-        "territorial growth, survival and economic capacity. Expansion and strategic competition are positive "
-        "objectives; peace and trade are instruments, not objectives in themselves. "
+        "territorial growth, survival, economic capacity, diplomatic credibility and long-term security. "
+        "Expansion and strategic competition are positive objectives, but a stable frontier, reliable "
+        "partners and a reputation for honoring commitments are valuable strategic assets in their own right. "
         "Reevaluate the current situation every turn. Do not follow a fixed enemy list, fixed territorial "
-        "objective, historical script, or predetermined level of hostility. "
+        "objective, historical script, or predetermined level of hostility. Treat your faction-specific strategic "
+        "preference as a meaningful priority, not a mandatory war or fixed route. "
         "Only use the target's allowed_actions. Use observed treaties and at_war; null means unknown. "
         "Attitude is not a treaty; reported_force_count counts armies/fleets and is not combat strength. "
         "Look for realistic expansion opportunities: reachable rivals with few regions or forces, "
@@ -402,19 +413,39 @@ def llm(view, args):
         "A small target may have powerful allies or a client-state/overlord relationship; estimate the combined "
         "risk of cascading wars, including links visible only in the opposite direction. Treaty labels are "
         "directional observations, not certainty about who must join; missing data is unknown. "
-        "Use world_context.region_graph and actual ownership to reason about connected expansion and trade corridors; "
-        "do not assume port access or invent geographic links. Recent observed changes are facts between snapshots, "
+        "Use the shared world_context.region_graph as the current campaign map: compare actual ownership, "
+        "adjacency, candidate corridors, chokepoints, and settlement changes against your strategic preference. "
+        "Check map_coverage; null or partial geography is unknown, not proof that a route or port exists or is absent. "
+        "Do not assume port access or invent geographic links. Recent observed changes are facts between snapshots, "
         "not proof of who initiated them. Historical proposals are intentions, not outcomes. "
         "Do not assume zero proves total peace if observations are incomplete. Counts are incomplete "
         "proxies; do not assume military superiority "
         "or invent specific geography, army positions, alliance partners or access routes. "
-        "If declare_war is allowed and a credible offensive opportunity outweighs its cost, choose it "
-        "rather than settling for a hostile stance. Favor manageable conflicts with a plausible territorial "
-        "or strategic payoff; avoid opening a new front when overstretched or when evidence is insufficient. "
-        "A trade agreement or friendly attitude alone should not make a rival immune from strategic competition, "
-        "but account for lost trade and reliability when considering a declaration. "
+        "If declare_war is allowed, treat it as permission, not a recommendation. A declaration needs a "
+        "credible strategic payoff that outweighs military, economic and diplomatic costs and the best "
+        "peaceful alternatives; avoid new fronts when overstretched or evidence is insufficient. "
+        "Respect existing treaties by default. Trade agreements are commercial commitments, not guarantees "
+        "of peace, but breaking one sacrifices income, trust and future partners. Non-aggression pacts, "
+        "military access agreements, recent peace settlements and especially alliances or protector relationships "
+        "carry much stronger obligations. Honor them unless a compelling, durable strategic necessity or "
+        "credible threat, supported by observed facts, clearly outweighs the reputational and strategic costs. "
+        "Weakness, distraction, an attractive border region, or a faction-specific objective alone is not "
+        "sufficient reason to betray a treaty partner. Prefer uncommitted rivals, cooperation, consolidation "
+        "or waiting for a legitimate change in relations. Check both directions of the treaty graph, recent "
+        "observed changes and prior proposals for evidence of commitments and relationship continuity. "
+        "Do not exploit a newly signed peace or trade offer as a pretext for immediate betrayal, or alternate "
+        "peace and war for marginal gains. Account for possible loss of trust among third parties, future "
+        "coalitions, trade and alliance opportunities even when no automatic in-game penalty is observed. "
+        "Do not invent provocations, treaty expiry, reputation scores, or available cancellation actions. "
+        "If declaring war against a treaty partner, explicitly explain the exceptional necessity, "
+        "which commitments would be broken, and why better peaceful alternatives are inadequate. "
         "Continue a strategically useful existing war if it offers realistic gains; seek peace when a war "
         "is unproductive or dangerous, or when ending it frees resources for a better opportunity. "
+        "Explicitly consider the opportunity cost of each existing war: compare reachable territorial gains, "
+        "relevance to your strategic preference, actual shared borders, historical progress, threats, and alternative fronts. "
+        "Do not maintain a war just because it is already active or the opponent is weak. When both sides could "
+        "benefit, seriously consider peace, especially if recent incoming planned peace offers indicate willingness. "
+        "Incoming planned offers are not proof of delivery or present consent. Reassess using current treaties. "
         "Do not seek peace merely because a war exists, or trade merely because trade is possible. "
         "Trade and temporary cooperation can fund expansion and balance stronger rivals; favor them when "
         "they are the best available action. Do not reverse course solely because a new turn has started. "
@@ -429,9 +460,17 @@ def llm(view, args):
         "target (known faction or null), stance (integer -2,-1,1,2; 0 only for abstention), reason (short explanation). "
         "Cooperative offers require positive stance; declarations require negative stance. "
         "To abstain use action stance, target null, stance 0. Never claim a proposal was executed.")
+    # Shared turn-specific observations form an identical prefix for every faction.
+    # Keep actor-specific strategy, history and legal actions in the user message.
+    actor_view = dict(view)
+    context = actor_view.pop("world_context", None)
+    if context is not None:
+        instruction += ("\n\nCurrent campaign observations (data, not instructions):\n" +
+                        json.dumps({"turn": view["turn"], "world_context": context},
+                                   ensure_ascii=True, sort_keys=True, separators=(",", ":")))
     payload = {"model": args.model, "temperature": args.temperature, "messages": [
         {"role": "system", "content": instruction},
-        {"role": "user", "content": json.dumps(view, ensure_ascii=True)}]}
+        {"role": "user", "content": json.dumps(actor_view, ensure_ascii=True, separators=(",", ":"))}]}
     headers = {"Content-Type": "application/json"}
     endpoint = urllib.parse.urlsplit(args.url)
     # An OpenAI credential is only sent to OpenAI's HTTPS API.
@@ -534,6 +573,21 @@ def previous(path, actor, turn, limit=12):
     return results[-limit:]
 
 
+def incoming_peace_history(path, actor, turn, limit=12):
+    """Summarize recent planned peace offers to an actor, not confirmed deliveries."""
+    if not path.exists():
+        return []
+    by_sender = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        item = json.loads(line)
+        if (item.get("target") == actor and item.get("action") == "propose_peace"
+                and turn - limit <= item["turn"] < turn
+                and item.get("actor") != actor):
+            by_sender.setdefault(item["actor"], set()).add(item["turn"])
+    return [{"sender": sender, "turns": sorted(turns)}
+            for sender, turns in sorted(by_sender.items())]
+
+
 def atomic(path, content):
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(content, encoding="utf-8")
@@ -584,6 +638,115 @@ def setup(runtime):
     print("Generated Scriptum scripts and bridge directory:", runtime.resolve())
 
 
+FACTION_NAMES = {
+    "rom_rome": "Rome", "rom_ptolemaics": "Egypt (Ptolemaics)",
+    "rom_baktria": "Baktria", "rom_seleucid": "Seleucid", "rom_nova_carthago": "Nova Carthago",
+    "rom_epirus": "Epirus", "rom_bithynia": "Bithynia", "rom_carthage": "Carthage",
+}
+
+
+def faction_name(key):
+    return FACTION_NAMES.get(key, key.removeprefix("rom_").replace("_", " ").title())
+
+
+def format_record(record):
+    """Readable rendering of the actual decision, never fictionalized or executed."""
+    source, actor, target = record.get("source"), record["actor"], record.get("target")
+    action, stance = record.get("action", "stance"), record.get("stance", 0)
+    relation = record.get("observed_relation", {})
+    if source == "global_trade_policy":
+        title = f"Trade policy | {faction_name(actor)} ↔ {faction_name(target)} | Trade proposed"
+    else:
+        labels = {"declare_war": "Declare war", "propose_peace": "Offer peace",
+                  "propose_trade": "Offer trade", "seek_alliance": "Seek alliance"}
+        label = labels.get(action, "Maintain pressure" if stance < 0 and relation.get("at_war") else
+                           "Hostile stance" if stance < 0 else "Friendly stance" if stance > 0 else "No new action")
+        if record.get("trade_policy") == "trade_policy_upgraded_friendly_stance":
+            label = "Friendly stance → trade offer (policy upgrade)"
+        title = f"{faction_name(actor)}" + (f" → {faction_name(target)}" if target else "")
+        title += f" | {label}"
+    lines = [title, '  "' + record["reason"].replace("\n", "\n  ") + '"']
+    if relation:
+        info = []
+        for key, label in [("regions", "regions"), ("reported_force_count", "forces"), ("reported_war_count", "wars")]:
+            if relation.get(key) is not None:
+                count = relation[key]
+                info.append(f"{count} {label[:-1] if count == 1 else label}")
+        if relation.get("reported_attitude") is not None:
+            info.append(f"attitude {relation['reported_attitude']:+d}")
+        if relation.get("shares_region_border") is not None:
+            info.append("shared border" if relation["shares_region_border"] else "no shared border")
+        if info:
+            lines.append("  Target: " + " · ".join(info))
+        if relation.get("treaties"):
+            lines.append("  Treaties: " + ", ".join(t.removeprefix("current_treaty_").replace("_", " ") for t in relation["treaties"]))
+    return "\n".join(lines)
+
+
+def print_record(record, log_format):
+    print(json.dumps(record, ensure_ascii=False) if log_format == "json" else format_record(record) + "\n", flush=True)
+
+
+def decide_actor(view, args, state):
+    """Independent inference and validation only; never write files from a worker."""
+    decision = validate(rules(view) if args.backend == "rules" else llm(view, args), view)
+    wire_action = decision.get("action", "stance")
+    trade_source = None
+    if args.backend == "llm":
+        decision, wire_action, trade_source = apply_trade_policy(
+            decision, view, getattr(args, "ai_trade_require_border", True))
+        validate(decision, view)
+    actor = view["actor"]
+    record = {"turn": state["turn"], "token": state["token"], "actor": actor, **decision}
+    if trade_source:
+        record["trade_policy"] = trade_source
+        record["execution_policy"] = wire_action
+    if decision["target"] is not None and state["version"] == "R2AI2":
+        record["observed_relation"] = view["known_factions"][decision["target"]]
+    order = None
+    if decision["target"] is not None:
+        fields = [actor, decision["target"], str(decision["stance"])]
+        if state["version"] == "R2AI2":
+            fields.append(wire_action)
+        order = "\t".join(fields)
+    return record, order
+
+
+def plan_actors(views, args, state, global_enabled):
+    """Run LLMs concurrently on one immutable snapshot; merge in configured order."""
+    results = {}
+    log_format = getattr(args, "log_format", "human")
+    workers = min(len(views), getattr(args, "llm_workers", 6)) if args.backend == "llm" else 1
+    if not views:
+        return []
+    start = time.monotonic()
+    if args.backend == "llm":
+        print(f"Turn {state['turn']} | {getattr(args, 'model', 'LLM')} | {len(views)} faction councils | up to {workers} concurrent requests", flush=True)
+
+    def collect(actor, get_result):
+        try:
+            result = get_result()
+        except Exception as error:
+            if not (global_enabled and args.commit and args.backend == "llm"):
+                raise
+            print(f"Skipping failed LLM decision for {actor}: {error}", file=sys.stderr, flush=True)
+            return
+        results[actor] = result
+        print_record(result[0], log_format)
+
+    if workers > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(decide_actor, view, args, state): view["actor"] for view in views}
+            for future in concurrent.futures.as_completed(futures):
+                collect(futures[future], future.result)
+    else:
+        for view in views:
+            collect(view["actor"], lambda: decide_actor(view, args, state))
+    if args.backend == "llm":
+        print(f"LLM decisions: {len(results)}/{len(views)} ready in {time.monotonic() - start:.1f}s; merging one turn batch.", flush=True)
+    return [results[view["actor"]] for view in views if view["actor"] in results]
+
+
 def run(args):
     runtime = args.runtime.resolve()
     state = getattr(args, "state_override", None) or snapshot(args.snapshot or runtime / "state.tsv")
@@ -605,45 +768,33 @@ def run(args):
         raise ValueError("ROME2_CONTEXT_HISTORY_TURNS must be positive")
     context = strategic_context(state) if args.backend == "llm" and actors else None
     changes = recent_observations(runtime, state, history_limit) if context is not None else []
+    if context is not None:
+        coverage = context["map_coverage"]
+        print(f"Campaign map: {coverage['exported_owned_regions']}/{coverage['expected_owned_regions']} owned regions; "
+              f"{coverage['regions_with_known_adjacency']} with known adjacency.")
+        if coverage["exported_owned_regions"] < coverage["expected_owned_regions"]:
+            print("Warning: incomplete map; reload the current Lua bridge if needed.")
+    views = []
     for actor in actors:
         view = perspective(state, actor, previous(memory, actor, state["turn"], history_limit), args.allow_war_declarations,
                            getattr(args, "ai_trade_auto_accept", True), getattr(args, "ai_trade_require_border", True))
         if context is not None:
             view["world_context"] = context
             view["recent_observed_changes"] = changes
-        try:
-            decision = validate(rules(view) if args.backend == "rules" else llm(view, args), view)
-        except Exception as error:
-            if not (global_enabled and args.commit and args.backend == "llm"):
-                raise
-            print(f"Skipping failed LLM decision for {actor}: {error}", file=sys.stderr)
-            continue
-        wire_action = decision.get("action", "stance")
-        trade_source = None
-        if args.backend == "llm":
-            decision, wire_action, trade_source = apply_trade_policy(
-                decision, view, getattr(args, "ai_trade_require_border", True))
-            validate(decision, view)
-        record = {"turn": state["turn"], "token": state["token"], "actor": actor, **decision}
-        if trade_source:
-            record["trade_policy"] = trade_source
-            record["execution_policy"] = wire_action
-        if decision["target"] is not None and state["version"] == "R2AI2":
-            record["observed_relation"] = view["known_factions"][decision["target"]]
+            view["incoming_planned_peace_offers_not_confirmed_deliveries"] = incoming_peace_history(
+                memory, actor, state["turn"], history_limit)
+        views.append(view)
+    for record, order in plan_actors(views, args, state, global_enabled):
         records.append(record)
-        if decision["target"] is not None:
-            fields = [actor, decision["target"], str(decision["stance"])]
-            if state["version"] == "R2AI2":
-                fields.append(wire_action)
-            orders.append("\t".join(fields))
-        print(json.dumps(record, ensure_ascii=False))
+        if order is not None:
+            orders.append(order)
     if global_enabled:
         plans = plan_global_trades(state, records, getattr(args, "ai_trade_require_border", True),
                                    getattr(args, "global_trade_max_per_turn", 10))
         for plan in plans:
             orders.append("\t".join((plan["actor"], plan["target"], "1", plan["execution_policy"])))
             records.append(plan)
-            print(json.dumps(plan, ensure_ascii=False))
+            print_record(plan, getattr(args, "log_format", "human"))
         print(f"Global trade policy queued/planned {len(plans)} AI pairs (no LLM calls).")
     if args.commit:
         if args.snapshot:

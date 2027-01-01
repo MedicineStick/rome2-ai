@@ -143,6 +143,29 @@ exact military strength, and keeps rival treasuries and food private. An
 attitude is not a treaty. The native AI retains control of battles,
 recruitment and military movement.
 
+### Readable campaign chronicle and parallel LLM calls
+
+By default the watcher prints a turn heading followed by faction names,
+planned diplomatic actions, original model explanations and compact target
+statistics as each decision completes. The JSON proposal records in each
+campaign's `memory.jsonl` are unchanged. Game-side receipts remain separate;
+printed plans are not confirmations of execution.
+
+Configure `ROME2_LLM_WORKERS=6` (or `--llm-workers 6`) to bound concurrent
+independent API calls. Set it to 1 for sequential calls or reduce it if your
+provider rate-limits requests. Every faction sees the same snapshot and
+history; workers never write orders or modify game state. Completed decisions
+are collected in the configured actor order, validated, globally matched
+for trade, and written once only if the snapshot is unchanged. The existing
+per-faction failure fallback remains active when global trade is enabled.
+The console reports elapsed planning time. Parallel calls do not reduce the
+number of API calls or guarantee a particular speedup or cache hit rate.
+
+Set `ROME2_LOG_FORMAT=json` (or `--log-format json`) for legacy JSON decision
+lines. Convert an existing mixed console log or `memory.jsonl` without changing
+it using `./run.sh format-log /absolute/path/to/log > readable.log`.
+Restart the watcher to apply changed settings; no game reload is required.
+
 ### Strategic context and faction-specific preferences
 
 The planner receives the full observed world diplomatic graph (directional
@@ -153,14 +176,23 @@ intelligence, rather than limited to the actor's immediate diplomatic contacts.
 Potential obligations are not treated as guaranteed engine behavior.
 
 The updated Lua bridge exports region ownership and region adjacency using
-the actual loaded campaign map. Old snapshots remain compatible; geography
-is unknown until the updated Lua bridge runs. Region names and available trade
-routes do not prove a region has a port.
+the actual loaded campaign map. The entire observed world context is serialized
+as compact JSON in a shared, turn-specific system-prompt prefix for every managed
+faction; each actor's legal actions, strategy, resources and history remain in the
+individual user message. This avoids duplicating the graph and allows compatible
+providers to reuse a common prompt prefix. Map coverage is logged as exported
+owned regions versus expected owned regions and regions with known adjacency.
+Old snapshots remain compatible; missing or partial geography is unknown. Region
+names and available trade routes do not prove a region has a port. Restart the
+watcher and save/reload the campaign to activate new Lua export code; do not
+reload the bridge manually after orders have already been processed this turn.
+Use the generated `runtime/.bridge/r2ai_live.lua`, not a stale `/tmp` copy.
 
 Each planned turn archives the snapshot in the campaign's `history/`
 folder. The model receives recent observed treaty changes and territory
 transfers, not invented causes or private intentions of other factions.
-It also receives its own previous proposals. Set `ROME2_CONTEXT_HISTORY_TURNS`
+It also receives its own previous proposals and recent incoming planned peace
+offers (deduplicated by sender and turn, not confirmed deliveries). Set `ROME2_CONTEXT_HISTORY_TURNS`
 to control the recent history window (default 12). Historical full snapshots
 are not recoverable from old proposal records; archived observations after
 a save rollback may describe an earlier branch, and are not guarantees of
@@ -168,9 +200,14 @@ the present game state.
 
 Optional `ROME2_STRATEGY_ROM_BAKTRIA` (or `ROME2_STRATEGY_<UPPERCASE_FACTION_KEY>`)
 in .env supplies a flexible faction-specific preference. Bactria's default
-prioritizes a viable corridor toward the Sea of Azov and Black Sea for trade.
-It must weigh geography, risk and alternative opportunities, not blindly
-declare war to reach a static objective. Larger graphs and history windows
+prioritizes sustainable maritime access to the Sea of Azov and Black Sea,
+by acquiring a connected, functional port settlement rather than merely
+bordering coastal territory. The current map does not verify port buildings
+or usable bilateral maritime trade routes; the model must distinguish candidate
+ports from confirmed access and avoid claiming completion without evidence.
+It should weigh the opportunity cost of continuing off-corridor wars versus
+peace, respect existing treaties, and adapt to risks and alternatives rather
+than blindly declare war to reach a static objective. Larger graphs and history windows
 increase API input usage.
 
 ### Opportunistic expansion strategy
@@ -183,10 +220,15 @@ are derived from observed bilateral treaties with active territorial factions,
 excluding rebels, slaves and landless factions. The original engine count
 remains in the raw snapshot for diagnostics, while the LLM sees only the
 observed strategic count (a lower bound) and its own known war opponents.
-Peace and
-trade are strategic tools, not the sole objectives. If a credible opportunity
-outweighs the risks, it may choose a declaration of war; enable this explicitly
-with `ROME2_ALLOW_WAR_DECLARATIONS=true`. A player faction may be targeted
+Peace, trade and diplomatic credibility are long-term strategic assets, not just
+short-term instruments. The model should honor treaties by default, distinguish
+commercial agreements from stronger non-aggression/access/peace commitments
+and alliances, and account for third-party trust and reputation. Attacking a
+treaty partner requires a compelling strategic necessity or credible threat,
+not merely an attractive conquest; it must explain the commitments at stake
+and why peaceful alternatives are inadequate. This is a prompt-level policy,
+not a new hard treaty lock or engine reputation mechanic. Declarations remain
+possible when justified; enable them with `ROME2_ALLOW_WAR_DECLARATIONS=true`. A player faction may be targeted
 by a declaration, but is never itself controlled by the planner. There is no
 war quota or persistent conquest script, and only one decision per managed
 faction per turn. Native AI handles actual movements, recruitment and battles.

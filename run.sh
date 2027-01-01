@@ -9,7 +9,8 @@ case "${1:-watch}" in
   test) shift; exec python3 agent.py --active "$@" ;;
   list) shift; exec python3 agent.py --active --list "$@" ;;
   setup) shift; exec python3 agent.py --setup "$@" ;;
+  format-log) shift; exec python3 format_log.py "$@" ;;
   autoload-prepare|autoload-install|autoload-status|autoload-restore)
     action="${1#autoload-}"; shift; exec python3 autoload.py "$action" "$@" ;;
-  *) echo 'Usage: ./run.sh [watch|restart|stop|test|list|setup|autoload-prepare|autoload-install|autoload-status|autoload-restore] [options]' >&2; exit 2 ;;
+  *) echo 'Usage: ./run.sh [watch|restart|stop|test|list|setup|format-log|autoload-prepare|autoload-install|autoload-status|autoload-restore] [options]' >&2; exit 2 ;;
 esac

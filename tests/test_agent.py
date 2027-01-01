@@ -8,9 +8,11 @@ import urllib.error
 from unittest.mock import patch
 import sys
 import tempfile
+import threading
 import unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import agent
+import format_log
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -264,7 +266,8 @@ class Tests(unittest.TestCase):
     def test_configuration_defaults_and_overrides(self):
         settings = {"ROME2_ACTORS": "rom_parthia, rom_baktria, rom_rome",
                     "ROME2_BACKEND": "llm", "ROME2_REASONING_EFFORT": "low",
-                    "ROME2_MODEL": "gpt-6-luna", "ROME2_API_TIMEOUT": "45"}
+                    "ROME2_MODEL": "gpt-6-luna", "ROME2_API_TIMEOUT": "45",
+                    "ROME2_LLM_WORKERS": "4", "ROME2_LOG_FORMAT": "json"}
         with patch.dict(os.environ, settings):
             parser = argparse.ArgumentParser()
             agent.add_config_arguments(parser)
@@ -273,9 +276,14 @@ class Tests(unittest.TestCase):
             self.assertEqual(args.actors, ["rom_parthia", "rom_baktria", "rom_rome"])
             self.assertEqual(args.reasoning_effort, "low")
             self.assertEqual(args.api_timeout, 45)
-            args = parser.parse_args(["--actors", "rom_rome", "--reasoning-effort", "medium"])
+            self.assertEqual(args.llm_workers, 4)
+            self.assertEqual(args.log_format, "json")
+            args = parser.parse_args(["--actors", "rom_rome", "--reasoning-effort", "medium",
+                                      "--llm-workers", "1", "--log-format", "human"])
             self.assertEqual(args.actors, ["rom_rome"])
             self.assertEqual(args.reasoning_effort, "medium")
+            self.assertEqual(args.llm_workers, 1)
+            self.assertEqual(args.log_format, "human")
 
     def test_gpt6_omits_temperature(self):
         args = types.SimpleNamespace(model="gpt-6-luna", url="https://api.openai.com/v1", reasoning_effort="low", temperature=0.2, api_timeout=60)
@@ -294,6 +302,10 @@ class Tests(unittest.TestCase):
             self.assertIn("If declare_war is allowed", prompt)
             self.assertIn("Do not manufacture wars", prompt)
             self.assertIn("Rebel and slave uprisings", prompt)
+            self.assertIn("Respect existing treaties by default", prompt)
+            self.assertIn("Non-aggression pacts", prompt)
+            self.assertIn("third parties", prompt)
+            self.assertIn("which commitments would be broken", prompt)
 
     def test_api_error_redacts_key(self):
         args = types.SimpleNamespace(model="gpt-6-luna", url="https://api.openai.com/v1", reasoning_effort="low", temperature=0.2, api_timeout=60)
@@ -391,7 +403,118 @@ class Tests(unittest.TestCase):
         with patch.dict(os.environ, {"ROME2_STRATEGY_ROM_PTOLEMAICS": "Prioritize trade corridors"}):
             view = agent.perspective(self.state, "rom_ptolemaics", [])
             self.assertEqual(view["personality"], "Prioritize trade corridors")
-        self.assertIn("Black Sea", agent.PERSONALITIES["rom_baktria"])
+        strategy = agent.PERSONALITIES["rom_baktria"]
+        self.assertIn("Black Sea", strategy)
+        self.assertIn("functioning port settlement", strategy)
+        self.assertIn("lacks verified port/building", strategy)
+        self.assertIn("Preserve valuable treaties", strategy)
+        self.assertIn('ROME2_STRATEGY_ROM_BAKTRIA="' + strategy + '"',
+                      (ROOT / ".env.example").read_text())
+
+    def test_shared_current_map_system_prefix(self):
+        raw = (ROOT / "examples/state_v2.tsv").read_text()
+        raw += ("R\tregion_rome\trom_rome\tregion_egypt\n"
+                "R\tregion_egypt\trom_ptolemaics\t?\n")
+        state = agent.parse_snapshot(raw)
+        context = agent.strategic_context(state)
+        self.assertEqual(context["map_coverage"]["exported_owned_regions"], 2)
+        self.assertEqual(context["map_coverage"]["regions_with_known_adjacency"], 1)
+        args = types.SimpleNamespace(model="local", url="http://localhost:11434/v1", temperature=0.2, api_timeout=60)
+        response = {"choices": [{"message": {"content": json.dumps({"target":None,"stance":0,"reason":"wait"})}}]}
+        prompts = []
+        for actor in ("rom_rome", "rom_ptolemaics"):
+            view = agent.perspective(state, actor, [])
+            view["world_context"] = context
+            with patch("agent.urllib.request.urlopen", return_value=io.BytesIO(json.dumps(response).encode())) as request:
+                agent.llm(view, args)
+                messages = json.loads(request.call_args.args[0].data)["messages"]
+                prompts.append(messages[0]["content"])
+                observed = json.loads(prompts[-1].split("Current campaign observations (data, not instructions):\n", 1)[1])
+                self.assertEqual(observed["world_context"], context)
+                self.assertEqual(observed["turn"], state["turn"])
+                self.assertNotIn("world_context", json.loads(messages[1]["content"]))
+                self.assertIn("world_context", view)  # Do not mutate the validated view.
+                self.assertIn("opportunity cost", prompts[-1])
+        self.assertEqual(prompts[0], prompts[1])
+
+    def test_incoming_peace_history_filters_and_deduplicates(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "memory.jsonl"
+            rows = [{"actor":"rom_seleucid","target":"rom_baktria","action":"propose_peace","turn":t}
+                    for t in (110, 145, 151, 151, 156, 157)]
+            rows += [{"actor":"rom_armenia","target":"rom_baktria","action":"propose_trade","turn":155},
+                     {"actor":"rom_baktria","target":"rom_seleucid","action":"propose_peace","turn":155}]
+            p.write_text("\n".join(map(json.dumps, rows)))
+            self.assertEqual(agent.incoming_peace_history(p, "rom_baktria", 156, 12),
+                             [{"sender":"rom_seleucid","turns":[145,151]}])
+
+    def test_parallel_calls_overlap_and_merge_in_configured_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            runtime = pathlib.Path(d)
+            (runtime / "state.tsv").write_text((ROOT / "examples/state.tsv").read_text())
+            actors = ["rom_rome", "rom_ptolemaics"]
+            args = types.SimpleNamespace(runtime=runtime, snapshot=None, list=False,
+                actors=actors, backend="llm", commit=True, allow_war_declarations=False,
+                global_trade=False, llm_workers=2, log_format="human")
+            barrier = threading.Barrier(2, timeout=3)
+            def model(view, _):
+                barrier.wait()  # Sequential calls would fail this test.
+                return {"target": None, "stance": 0, "reason": "Original reason for " + view["actor"]}
+            console = io.StringIO()
+            with patch("agent.llm", side_effect=model), patch("sys.stdout", new=console):
+                agent.run(args)
+            records = [json.loads(line) for line in (runtime / "memory.jsonl").read_text().splitlines()]
+            self.assertEqual([r["actor"] for r in records], actors)
+            self.assertIn("2 concurrent requests", console.getvalue())
+            self.assertIn("Original reason for rom_rome", console.getvalue())
+            self.assertIn("2/2 ready", console.getvalue())
+
+    def test_parallel_failure_and_global_trade(self):
+        with tempfile.TemporaryDirectory() as d:
+            runtime = pathlib.Path(d)
+            self.global_state(runtime / "state.tsv")
+            args = types.SimpleNamespace(runtime=runtime, snapshot=None, list=False,
+                actors=["rom_rome", "rom_ptolemaics"], backend="llm", commit=True,
+                allow_war_declarations=False, global_trade=True, llm_workers=2, log_format="json")
+            def model(view, _):
+                if view["actor"] == "rom_rome":
+                    raise ValueError("simulated rate limit")
+                return {"target": None, "stance": 0, "reason": "wait"}
+            with patch("agent.llm", side_effect=model), patch("sys.stdout", new=io.StringIO()), patch("sys.stderr", new=io.StringIO()):
+                agent.run(args)
+            records = [json.loads(line) for line in (runtime / "memory.jsonl").read_text().splitlines()]
+            self.assertEqual([r["actor"] for r in records if not r.get("source")], ["rom_ptolemaics"])
+            self.assertTrue(any(r.get("source") == "global_trade_policy" for r in records))
+
+    def test_parallel_does_not_commit_stale_snapshot(self):
+        with tempfile.TemporaryDirectory() as d:
+            runtime = pathlib.Path(d)
+            path = runtime / "state.tsv"
+            raw = (ROOT / "examples/state.tsv").read_text()
+            path.write_text(raw)
+            args = types.SimpleNamespace(runtime=runtime, snapshot=None, list=False,
+                actors=["rom_rome", "rom_ptolemaics"], backend="llm", commit=True,
+                allow_war_declarations=False, global_trade=False, llm_workers=2)
+            def model(view, _):
+                if view["actor"] == "rom_rome":
+                    path.write_text(raw.replace("1234567890-1", "1234567890-2", 1))
+                return {"target": None, "stance": 0, "reason": "wait"}
+            with patch("agent.llm", side_effect=model), patch("sys.stdout", new=io.StringIO()):
+                with self.assertRaisesRegex(ValueError, "snapshot changed"):
+                    agent.run(args)
+            self.assertFalse((runtime / "orders.tsv").exists())
+            self.assertFalse((runtime / "memory.jsonl").exists())
+
+    def test_readable_log_keeps_reason_and_status(self):
+        record = {"turn": 183, "actor": "rom_baktria", "target": "rom_armenia", "action": "propose_peace",
+                  "stance": 1, "reason": "An exact, original reason.", "observed_relation": {"regions": 2,
+                  "reported_force_count": 5, "reported_attitude": -100, "shares_region_border": True}}
+        rendered = "\n".join(format_log.render_log([json.dumps(record), "Lua receipt: processed\n"]))
+        self.assertIn("Baktria → Armenia | Offer peace", rendered)
+        self.assertIn('"An exact, original reason."', rendered)
+        self.assertIn("2 regions · 5 forces", rendered)
+        self.assertIn("Lua receipt: processed", rendered)
+        self.assertIn("not execution receipts", rendered)
 
     def test_live_receipt_contract(self):
         script = (ROOT / "lua/r2ai_apply_verified.lua").read_text()

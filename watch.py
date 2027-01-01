@@ -113,7 +113,7 @@ def main():
         next_retry = 0.0
         print("Watching", bridge, "campaign base:", base, "mode:", args.campaign_mode, "backend:", args.backend,
               "model:", args.model if args.backend == "llm" else "n/a",
-              "reasoning:", args.reasoning_effort, "actors:", ", ".join(args.actors or []), flush=True)
+              "reasoning:", args.reasoning_effort, "LLM workers:", args.llm_workers, "log:", args.log_format, "actors:", ", ".join(args.actors or []), flush=True)
         while True:
             last_receipt = report_receipt(bridge, last_receipt)
             try:
@@ -162,11 +162,12 @@ def main():
                         and state["factions"][a]["regions"] > 0]
                     if actors or (args.global_trade and state.get("global_trade_capable")):
                         selector = ["--actors", *actors] if actors else ["--global-only"]
-                        cmd = [sys.executable, str(agent.ROOT / "agent.py"),
+                        cmd = [sys.executable, "-u", str(agent.ROOT / "agent.py"),
                             "--runtime", str(root), *selector,
                             "--backend", args.backend, "--model", args.model,
                             "--url", args.url, "--reasoning-effort", args.reasoning_effort,
                             "--api-timeout", str(args.api_timeout), "--temperature", str(args.temperature),
+                            "--llm-workers", str(args.llm_workers), "--log-format", args.log_format,
                             "--allow-war-declarations", str(args.allow_war_declarations).lower(),
                             "--ai-trade-auto-accept", str(args.ai_trade_auto_accept).lower(),
                             "--ai-trade-require-border", str(args.ai_trade_require_border).lower(),
